@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,7 +35,7 @@ func NewCloudBackend(baseURL, token string) *CloudBackend {
 	return &CloudBackend{
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		Token:   token,
-		Client:  &http.Client{Timeout: 2 * time.Minute},
+		Client:  newHTTPClient(2 * time.Minute),
 	}
 }
 
@@ -66,15 +67,12 @@ func (b *CloudBackend) doJSON(ctx context.Context, method, path string, reqBody 
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := b.Client.Do(req)
+	status, raw, err := metadataRequest(b.Client, req)
 	if err != nil {
 		return fmt.Errorf("request %s: %w", path, err)
 	}
-	defer resp.Body.Close()
-
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("%s failed (HTTP %d): %s", path, resp.StatusCode, string(raw))
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("%s failed (HTTP %d): %s", path, status, string(raw))
 	}
 
 	var env cloudEnvelope
@@ -144,6 +142,9 @@ func (b *CloudBackend) Submit(ctx context.Context, files []string, opts ParseOpt
 	if err != nil {
 		return "", err
 	}
+	if submitResp.BatchID == "" {
+		return "", fmt.Errorf("submit response missing batch_id")
+	}
 	if len(submitResp.FileURLs) != len(files) {
 		return "", fmt.Errorf("expected %d upload URLs, got %d", len(files), len(submitResp.FileURLs))
 	}
@@ -176,14 +177,12 @@ func (b *CloudBackend) putFile(ctx context.Context, uploadURL, path string) erro
 	}
 	req.ContentLength = info.Size()
 
-	resp, err := b.Client.Do(req)
+	status, raw, err := metadataRequest(b.Client, req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		raw, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("upload failed (HTTP %d): %s", resp.StatusCode, string(raw))
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("upload failed (HTTP %d): %s", status, raw)
 	}
 	return nil
 }
@@ -203,7 +202,7 @@ type cloudBatchStatusResp struct {
 
 func (b *CloudBackend) Status(ctx context.Context, jobID string) (JobStatus, error) {
 	var statusResp cloudBatchStatusResp
-	if err := b.doJSON(ctx, http.MethodGet, "/api/v4/extract-results/batch/"+jobID, nil, &statusResp); err != nil {
+	if err := b.doJSON(ctx, http.MethodGet, "/api/v4/extract-results/batch/"+url.PathEscape(jobID), nil, &statusResp); err != nil {
 		return JobStatus{}, err
 	}
 
@@ -246,6 +245,7 @@ func (b *CloudBackend) Download(ctx context.Context, jobID string, status JobSta
 	}
 
 	var written []string
+	used := map[string]bool{}
 	for _, f := range status.Files {
 		if f.State != StateDone {
 			continue
@@ -262,8 +262,8 @@ func (b *CloudBackend) Download(ctx context.Context, jobID string, status JobSta
 		if err != nil {
 			return written, fmt.Errorf("download %s: %w", f.Name, err)
 		}
-		if resp.StatusCode >= 400 {
-			raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes))
 			resp.Body.Close()
 			return written, fmt.Errorf("download %s failed (HTTP %d): %s", f.Name, resp.StatusCode, string(raw))
 		}
@@ -275,7 +275,10 @@ func (b *CloudBackend) Download(ctx context.Context, jobID string, status JobSta
 		}
 		_, copyErr := io.Copy(tmp, resp.Body)
 		resp.Body.Close()
-		tmp.Close()
+		closeErr := tmp.Close()
+		if copyErr == nil {
+			copyErr = closeErr
+		}
 		if copyErr != nil {
 			os.Remove(tmp.Name())
 			return written, copyErr
@@ -286,8 +289,7 @@ func (b *CloudBackend) Download(ctx context.Context, jobID string, status JobSta
 			// Several files in this job would otherwise all extract the same
 			// entry names (e.g. "full.md") into outDir; keep one subfolder
 			// per file, named by its stem, to avoid collisions.
-			stem := strings.TrimSuffix(f.Name, filepath.Ext(f.Name))
-			destDir = filepath.Join(outDir, stem)
+			destDir = resultDirectory(outDir, f.Name, used)
 		}
 		extracted, err := extractZip(tmp.Name(), destDir, nil)
 		os.Remove(tmp.Name())

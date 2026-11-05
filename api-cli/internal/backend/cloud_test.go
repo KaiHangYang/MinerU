@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -207,4 +208,28 @@ func sameSet(got, want []string) bool {
 		}
 	}
 	return true
+}
+
+func TestCloudResultDirectoriesStayInsideOutput(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		zw := zip.NewWriter(w)
+		f, _ := zw.Create("full.md")
+		fmt.Fprint(f, "# result")
+		zw.Close()
+	}))
+	defer srv.Close()
+	out := filepath.Join(t.TempDir(), "output")
+	status := JobStatus{Files: []FileResult{
+		{Name: "../../escape.pdf", State: StateDone, ZipURL: srv.URL},
+		{Name: `..\..\escape.pdf`, State: StateDone, ZipURL: srv.URL},
+	}}
+	written, err := NewCloudBackend(srv.URL, "token").Download(context.Background(), "batch", status, out, false)
+	if err != nil || len(written) != 2 {
+		t.Fatalf("written=%v err=%v", written, err)
+	}
+	for i, dir := range []string{"escape", "escape-2"} {
+		if written[i] != filepath.Join(out, dir, "full.md") {
+			t.Fatalf("unsafe or colliding output: %v", written)
+		}
+	}
 }

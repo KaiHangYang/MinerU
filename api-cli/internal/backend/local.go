@@ -30,19 +30,7 @@ type LocalBackend struct {
 func NewLocalBackend(baseURL string) *LocalBackend {
 	return &LocalBackend{
 		BaseURL: strings.TrimRight(baseURL, "/"),
-		Client: &http.Client{
-			Timeout: 5 * time.Minute,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 10 {
-					return fmt.Errorf("stopped after 10 redirects")
-				}
-				base, err := url.Parse(baseURL)
-				if err != nil || !sameOrigin(base, req.URL) {
-					req.Header.Del("Authorization")
-				}
-				return nil
-			},
-		},
+		Client:  newHTTPClient(5 * time.Minute),
 	}
 }
 
@@ -123,15 +111,12 @@ func (b *LocalBackend) Submit(ctx context.Context, files []string, opts ParseOpt
 	req.Header.Set("Content-Type", w.FormDataContentType())
 
 	b.authorize(req)
-	resp, err := b.Client.Do(req)
+	status, raw, err := metadataRequest(b.Client, req)
 	if err != nil {
 		return "", fmt.Errorf("submit to %s: %w", b.BaseURL, err)
 	}
-	defer resp.Body.Close()
-
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("submit failed (HTTP %d): %s", resp.StatusCode, string(raw))
+	if status != http.StatusAccepted && status != http.StatusOK {
+		return "", fmt.Errorf("submit failed (HTTP %d): %s", status, string(raw))
 	}
 
 	var parsed localSubmitResponse
@@ -162,23 +147,20 @@ func (b *LocalBackend) Status(ctx context.Context, jobID string) (JobStatus, err
 	if b.v1 {
 		return b.statusV1(ctx, jobID)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.BaseURL+"/tasks/"+jobID, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.BaseURL+"/tasks/"+url.PathEscape(jobID), nil)
 	if err != nil {
 		return JobStatus{}, err
 	}
 	b.authorize(req)
-	resp, err := b.Client.Do(req)
+	status, raw, err := metadataRequest(b.Client, req)
 	if err != nil {
 		return JobStatus{}, err
 	}
-	defer resp.Body.Close()
-
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode == http.StatusNotFound {
+	if status == http.StatusNotFound {
 		return JobStatus{}, fmt.Errorf("task %s not found (results expire after the server's retention window)", jobID)
 	}
-	if resp.StatusCode >= 400 && resp.StatusCode != http.StatusOK {
-		return JobStatus{}, fmt.Errorf("status check failed (HTTP %d): %s", resp.StatusCode, string(raw))
+	if status != http.StatusOK {
+		return JobStatus{}, fmt.Errorf("status check failed (HTTP %d): %s", status, string(raw))
 	}
 
 	var parsed localStatusResponse
@@ -223,7 +205,7 @@ func (b *LocalBackend) Download(ctx context.Context, jobID string, status JobSta
 	if b.v1 {
 		return b.downloadV1(ctx, status, outDir, verbose)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.BaseURL+"/tasks/"+jobID+"/result", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.BaseURL+"/tasks/"+url.PathEscape(jobID)+"/result", nil)
 	if err != nil {
 		return nil, err
 	}

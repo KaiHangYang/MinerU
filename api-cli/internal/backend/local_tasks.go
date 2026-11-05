@@ -63,6 +63,9 @@ func sameOrigin(a, b *url.URL) bool {
 func (b *LocalBackend) authorize(req *http.Request) {
 	base, err := url.Parse(b.BaseURL)
 	if err == nil && b.APIKey != "" && sameOrigin(base, req.URL) {
+		if req.Header.Get("Authorization") != "" {
+			return
+		}
 		req.Header.Set("Authorization", "Bearer "+b.APIKey)
 	} else if b.APIKey != "" && req.Header.Get("Authorization") == "Bearer "+b.APIKey {
 		req.Header.Del("Authorization")
@@ -219,17 +222,12 @@ func (b *LocalBackend) uploadTaskFile(ctx context.Context, path string, file tas
 	}
 	b.authorize(req)
 	req.ContentLength = info.Size()
-	resp, err := b.Client.Do(req)
+	status, raw, err := metadataRequest(b.Client, req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("upload failed (HTTP %d): %s", resp.StatusCode, raw)
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("upload failed (HTTP %d): %s", status, raw)
 	}
 	return nil
 }

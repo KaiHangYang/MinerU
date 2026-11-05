@@ -26,12 +26,12 @@ func (b *LocalBackend) detectProtocol(ctx context.Context) error {
 		return err
 	}
 	b.authorize(req)
-	resp, err := b.Client.Do(req)
+	status, raw, err := metadataRequest(b.Client, req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	switch resp.StatusCode {
+
+	switch status {
 	case http.StatusNotFound:
 		b.v1 = false
 	case http.StatusOK:
@@ -42,7 +42,7 @@ func (b *LocalBackend) detectProtocol(ctx context.Context) error {
 				Sources []string `json:"sources"`
 			} `json:"features"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
+		if err := json.Unmarshal(raw, &health); err != nil {
 			return fmt.Errorf("decode V1 health: %w", err)
 		}
 		if health.Status != "ok" {
@@ -51,8 +51,7 @@ func (b *LocalBackend) detectProtocol(ctx context.Context) error {
 		b.v1 = true
 		b.tasks = slices.Contains(health.Features.Formats, "default") && slices.Contains(health.Features.Sources, "upload")
 	default:
-		raw, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("V1 health failed (HTTP %d): %s", resp.StatusCode, raw)
+		return fmt.Errorf("V1 health failed (HTTP %d): %s", status, raw)
 	}
 	b.protocolChecked = true
 	return nil
@@ -73,19 +72,17 @@ func (b *LocalBackend) v1JSON(ctx context.Context, method, path string, body, re
 	}
 	req.Header.Set("Content-Type", "application/json")
 	b.authorize(req)
-	resp, err := b.Client.Do(req)
+	status, raw, err := metadataRequest(b.Client, req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		raw, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("%s %s failed (HTTP %d): %s", method, path, resp.StatusCode, raw)
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("%s %s failed (HTTP %d): %s", method, path, status, raw)
 	}
 	if result == nil {
 		return nil
 	}
-	return json.NewDecoder(resp.Body).Decode(result)
+	return json.Unmarshal(raw, result)
 }
 
 type v1Upload struct {
@@ -123,9 +120,9 @@ func (b *LocalBackend) uploadV1(ctx context.Context, path string) (string, error
 		if upload.ID == "" || upload.URL == "" {
 			return "", fmt.Errorf("upload response missing id or upload_url")
 		}
-		uploadURL := upload.URL
-		if strings.HasPrefix(uploadURL, "/") {
-			uploadURL = b.BaseURL + uploadURL
+		uploadURL, err := b.resolveLink(upload.URL)
+		if err != nil {
+			return "", err
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, f)
 		if err != nil {
@@ -136,17 +133,12 @@ func (b *LocalBackend) uploadV1(ctx context.Context, path string) (string, error
 			req.Header.Set(k, v)
 		}
 		b.authorize(req)
-		resp, err := b.Client.Do(req)
+		status, raw, err := metadataRequest(b.Client, req)
 		if err != nil {
 			return "", err
 		}
-		raw, readErr := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if readErr != nil {
-			return "", readErr
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return "", fmt.Errorf("upload failed (HTTP %d): %s", resp.StatusCode, raw)
+		if status < 200 || status >= 300 {
+			return "", fmt.Errorf("upload failed (HTTP %d): %s", status, raw)
 		}
 		if err := b.v1JSON(ctx, http.MethodPost, "/v1/uploads/"+url.PathEscape(upload.ID)+"/complete", map[string]any{}, &upload); err != nil {
 			return "", err
@@ -259,17 +251,7 @@ func (b *LocalBackend) downloadV1(ctx context.Context, status JobStatus, outDir 
 		}
 		dest := outDir
 		if len(status.Files) > 1 {
-			name := filepath.Base(strings.ReplaceAll(file.Name, "\\", "/"))
-			stem := strings.TrimSuffix(name, filepath.Ext(name))
-			if stem == "" || stem == "." || stem == ".." {
-				stem = "document"
-			}
-			folder := stem
-			for n := 2; used[strings.ToLower(folder)]; n++ {
-				folder = fmt.Sprintf("%s-%d", stem, n)
-			}
-			used[strings.ToLower(folder)] = true
-			dest = filepath.Join(outDir, folder)
+			dest = resultDirectory(outDir, file.Name, used)
 		}
 		resultURL := file.ZipURL
 		if resultURL == "" {

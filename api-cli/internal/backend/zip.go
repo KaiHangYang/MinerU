@@ -71,3 +71,19 @@ func extractZip(src, destDir string, rewrite func(name string) string) ([]string
 	}
 	return written, nil
 }
+
+// Result filenames come from HTTP metadata, so discard path components and
+// disambiguate stems before choosing a per-document extraction directory.
+func resultDirectory(outDir, name string, used map[string]bool) string {
+	name = filepath.Base(strings.ReplaceAll(name, "\\", "/"))
+	stem := strings.TrimSuffix(name, filepath.Ext(name))
+	if stem == "" || stem == "." || stem == ".." {
+		stem = "document"
+	}
+	folder := stem
+	for n := 2; used[strings.ToLower(folder)]; n++ {
+		folder = fmt.Sprintf("%s-%d", stem, n)
+	}
+	used[strings.ToLower(folder)] = true
+	return filepath.Join(outDir, folder)
+}
