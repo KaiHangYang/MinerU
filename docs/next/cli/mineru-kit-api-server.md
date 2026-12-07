@@ -67,13 +67,13 @@ CPU 数沿用进程可用逻辑核数，考虑亲和性和 Linux cgroup 配额�
 
 自动推荐先解析有效小模型后端。Torch（包括 auto 最终选择 Torch）使用经过可用性验证的 CUDA/ROCm、MPS、XPU 等加速设备，开放全部四档；显式 CPU、设备不可用或探测失败时按 CPU 核数推荐。该分支不调用 ONNX 选型、不下载校准模型或改写其配置/记录。
 
-ONNX 分支直接调用现有设备选择入口，不再进行显卡库存初选或显存检查。无论 CPU 核数多少，均在发布服务能力前完成适用选型：GPU 开放全部四档，CPU 按表中核数规则推荐。不受支持平台的 CPU 回退由 ONNX 入口处理，不额外探测 Apple Metal。显式 `--tier` 和 Python 精确集合跳过自动推荐。
+ONNX 分支直接调用现有设备选择入口，不再进行独立的显卡库存初选或显存检查；ONNX auto 的独显容量检查在设备选型内部完成。无论 CPU 核数多少，均在发布服务能力前完成适用选型：GPU 开放全部四档，CPU 按表中核数规则推荐。不受支持平台的 CPU 回退由 ONNX 入口处理，不额外探测 Apple Metal。显式 `--tier` 和 Python 精确集合跳过自动推荐。
 
-推荐与 llama.cpp 自动模式复用相同的小模型设备选择入口，不读取 llama 专用参数，也不增加显卡匹配或独立测速。显存容量未知、偏小或查询失败均不参与推荐；`hardware detect --json` 为兼容保留 `gpu_memory: null`。
+推荐、llama.cpp 自动模式和默认模型加载统一复用 `resolve_runtime_device()` 的不可变进程快照，不读取 llama 专用参数，也不增加显卡匹配或独立测速。推荐自身不增加显存检查；ONNX auto 的独显容量不足或未知会先选择 CPU，再按 CPU 规则推荐；`hardware detect --json` 为兼容保留 `gpu_memory: null`。
 
-启动选型继续遵守 `model.onnx_device`：`auto` 才按设备策略决定是否测速，显式或已保存的 `cpu/gpu` 不强制重新校准。Windows 确认的独显，以及 Linux 通过兼容检查、由 Vulkan 唯一识别并配置物理绑定的独显，均跳过 OCR 校准；首次真实 GPU 会话成功后才保存设备偏好。集显或类型无法确认的候选继续按 0.8 阈值测速。需要测速时会按正常模型生命周期准备或下载 OCR rec 权重，并复用已有进程缓存、文件锁、采样阈值及失败回退。下载和模型准备不计入 15 秒校准子进程超时。校准失败或结果不稳定不会阻止后续推荐，但不作为 GPU 胜出证据。
+启动选型继续遵守 `model.onnx_device`：`auto` 才按设备策略决定是否测速，显式或已保存的 `cpu/gpu` 不强制重新校准。Windows 确认的独显，以及 Linux 通过兼容检查、由 Vulkan 确认并限制到相同型号的独显，在 auto 下总显存四舍五入后至少 6 GB 才跳过 OCR 校准；不足或未知直接使用 CPU，不再尝试集显或校准。首次真实 GPU 会话成功后才保存 GPU 偏好，容量回退不写回配置。集显或类型无法确认的候选继续按 0.8 阈值测速。需要测速时会按正常模型生命周期准备或下载 OCR rec 权重，并复用已有进程缓存、文件锁、采样阈值及失败回退。下载和模型准备不计入 15 秒校准子进程超时。校准失败或结果不稳定不会阻止后续推荐，但不作为 GPU 胜出证据。
 
-实际 OCR 校准把证据保存在 `<配置文件路径>.onnx-calibration.json`。自动推荐直接采用本次设备结论，历史记录只供诊断，不额外要求有效性能证据。显式或已保存的 `gpu` 只要实际选型为 GPU 就开放全部四档；本次 CPU 或失败结果不会被静态库存覆盖。之后 `/v1/tiers` 在服务生命周期内固定。
+实际 OCR 校准把证据保存在 `<配置文件路径>.onnx-calibration.json`。自动推荐直接采用本次设备结论，历史记录只供诊断，不额外要求有效性能证据。显式或已保存的 `gpu` 只要实际选型为 GPU 就开放全部四档；本次 CPU 或失败结果不会被静态库存覆盖。之后 `/v1/tiers` 和默认设备决策在进程生命周期内固定；配置写回不会改变当前模型缓存。
 
 远程 VLM 配置不自动扩大推荐上限，也不增加 VLM 性能测试。上述 OCR 选型不要求 `--preload-models`；该参数仍另外控制完整模型或 VLM 客户端的提前初始化。
 
@@ -98,7 +98,7 @@ SaaS 可按共同契约仅发布 standard，原生文档由同一服务解析。
 
 非连续精确集合只用于 Python 工厂或部署方自己的服务配置，不能通过本地 CLI 表达。原 `--tiers standard` 只开放 standard，与新 `--tier standard` 的上限展开语义不同。
 
-WebUI、Router、Doclib 的托管 standard 均只开放到 standard，不再隐含 advanced；需要时显式配置 advanced。WebUI 默认配置为 auto，Router、Doclib 仍为 standard。Doclib 的 `parse_server.local.managed_tier` 支持 basic、standard、advanced，其原生执行路径保持现状。Advanced 的模型检查与下载使用 Standard 模型配置。
+WebUI、Router、Doclib 的托管 standard 均只开放到 standard，不再隐含 advanced；需要时显式配置 advanced。WebUI 和 Router 默认配置为 auto，Doclib 仍为 standard。Doclib 的 `parse_server.local.managed_tier` 支持 basic、standard、advanced，其原生执行路径保持现状。Advanced 的模型检查与下载使用 Standard 模型配置。
 
 ## 4. self-hosted 与 managed
 
@@ -127,6 +127,11 @@ Standard/Advanced 上限复用 Standard 模型配置，Basic 上限使用 Basic 
 OCR 模式通过每次 `POST /v1/tasks` 请求的 `ocr_mode` 设置，可选 `auto`、`txt`、`ocr`，省略时为 `auto`。启动参数 `--ocr-mode` 已移除，传入会报错；Python `create_app()` 同样不再接受该参数。
 
 模型默认在首次解析时懒加载。`--preload-models` 会在 Basic、Standard 或 Advanced 服务启动时提前初始化所需模型或 VLM 客户端，并在失败时让能力接口返回明确错误；该参数对 Flash 无操作，但 Flash OCR 首次使用时仍需要小模型资源。Doclib managed parse-server 会自动启用模型预加载。
+
+### 执行超时
+
+`--task-timeout` 控制每个文件的实际执行期限，默认 `3600` 秒，必须为正整数；Python 工厂对应 `task_timeout_seconds`。计时从取得执行名额开始，包含解析和产物打包，不包含上传、排队、下载及启动预加载。
+超时后任务进入失败终态、服务拒绝继续接单；独立 API 不自行杀死宿主，由部署方重建。Router 托管模式另有父进程监督，即使 API 事件循环或取消清理挂起，也能回收整个 worker 并恢复。
 
 ### 服务日志级别
 
@@ -220,6 +225,11 @@ Python 可使用 `create_app(vlm_config=VlmConfig(...))` 完整覆盖全局配�
 `--reload` 不进入正式命令设计。
 
 本地 api-server 默认监听 loopback。它可以通过 `--api-key` 设置固定 API Key；默认不设置 API Key。设置后，客户端必须发送 `Authorization: Bearer <api-key>`。
+
+URL 来源仅允许公网单播目标。worker 校验全部 DNS 地址并固定连接已校验的 IP，内网、回环、
+链路本地、云元数据和特殊地址返回逐文件 `unsupported_source` 错误。`--allow-http-source` 仅放行
+公网 HTTP。URL 下载使用直连并拒绝重定向，环境代理对此下载无效，环境 CA 配置继续用于 TLS 校验。
+对外部署应配置 API Key 和 worker 出站限制。内网文档可以通过客户端上传。
 
 ## 6. API 覆盖范围
 

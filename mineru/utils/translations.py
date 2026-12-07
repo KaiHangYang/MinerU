@@ -12,6 +12,12 @@ ZH_MESSAGES: dict[str, str] = {
     # ------------------------------------------------------------------ 共享
     "JSON output": "JSON 输出",
     "Verbose output": "详细输出",
+    "Batch finished: succeeded={succeeded}, skipped={skipped}, failed={failed}, unprocessed={unprocessed}.": (
+        "批次完成：成功={succeeded}，跳过={skipped}，失败={failed}，未处理={unprocessed}。"
+    ),
+    "Skipped {path}: [{code}] {error}": "已跳过 {path}：[{code}] {error}",
+    "Failed to write {path}: {error}": "写入 {path} 失败：{error}",
+    "Unsupported OCR mode: {mode}": "不支持的 OCR 模式：{mode}",
     "Max rows": "最大行数",
     "Result offset": "结果偏移量",
     "yes": "是",
@@ -74,6 +80,12 @@ ZH_MESSAGES: dict[str, str] = {
     ),
     "Read N pages/blocks before and after the locator": "在定位符前后各读取 N 页/块",
     "Output format: markdown, image": "输出格式: markdown、image",
+    "Image output path; creates parent directories; Markdown only accepts '-'": (
+        "图片输出路径；自动创建父目录；Markdown 仅接受 '-'"
+    ),
+    "Markdown read does not write files. Use stdout redirection or the SDK to save text.": (
+        "Markdown 阅读不写入文件。请使用 stdout 重定向或 SDK 保存文本。"
+    ),
     "Omit continuation marker from output": "输出中省略续读标记",
     "No image asset returned.": "未返回图片素材。",
     "Image output requires a file path ending with .png, .jpg, .jpeg, or .webp; stdout is not supported.": (
@@ -465,7 +477,11 @@ ZH_MESSAGES: dict[str, str] = {
     "Managed API server tier ceiling: auto, flash, basic, standard, advanced; ignored with --api-url": (
         "托管 API server 的档位上限：auto、flash、basic、standard、advanced；指定 --api-url 时忽略"
     ),
-    "Managed server job concurrency": "托管服务的任务并发数",
+    "WebUI conversion limit (MINERU_WEBUI_CONCURRENCY). Managed worker shares the limit (default: 1); "
+    "with --api-url the default is no local limit.": (
+        "WebUI 转换并发数（MINERU_WEBUI_CONCURRENCY）。托管 worker 使用相同并发数，默认 1；"
+        "指定 --api-url 时默认不设本地转换上限。"
+    ),
     "Disable managed server image analysis": "禁用托管服务的图像分析",
     "Preload managed server models": "预加载托管服务的模型",
     # ------------------------------------------------------- kit api-server
@@ -579,12 +595,26 @@ ZH_MESSAGES: dict[str, str] = {
     "Unsupported worker tier '{tier}'. Supported tiers: {tiers}": "不支持的 worker 档位 '{tier}'。支持的档位: {tiers}",
     "Enable auto-reload": "启用自动重载",
     "Existing MinerU V1 API base URL; repeat to add upstreams": "既有的 MinerU V1 API 基础 URL;可重复传入以添加多个上游",
-    "Local workers: auto, none, or GPU CSV": "本地 worker: auto、none 或 GPU 列表(CSV)",
+    "Local workers: auto, inherit, none, or GPU CSV": "本地 worker: auto、inherit、none 或 GPU 列表(CSV)",
+    "Maximum execution seconds per file": "单文件最大执行秒数（不含排队，默认 3600）",
+    "Maximum execution seconds per file (managed mode only; default: 3600)": (
+        "单文件最大执行秒数（仅托管模式生效，默认 3600）"
+    ),
     "Host for managed api-server workers": "托管 api-server worker 的主机",
-    "Managed worker tier ceiling: flash, basic, standard, advanced": "托管 worker 档位上限: flash、basic、standard、advanced",
+    "Managed worker tier ceiling: auto, flash, basic, standard, advanced": (
+        "托管 worker 档位上限: auto、flash、basic、standard、advanced"
+    ),
     "Concurrency per managed worker": "每个托管 worker 的并发数",
     "Preload models in managed workers": "在托管 worker 中预加载模型",
     # -------------------------------------------------------- kit common
+    "A new MinerU stable release is available: {current} -> {latest}. "
+    "Upgrade mineru using the package manager for this environment.": (
+        "发现 MinerU 新稳定版：{current} -> {latest}。请使用当前环境对应的包管理器升级 mineru。"
+    ),
+    "A new MinerU stable release is available: {current} -> {latest}. "
+    "It requires Python {requires}; this environment uses Python {python}.": (
+        "发现 MinerU 新稳定版：{current} -> {latest}。该版本需要 Python {requires}；当前环境使用 Python {python}。"
+    ),
     "No input files found.": "未找到输入文件。",
     "Directory input must be expanded before validation: {path}": "目录输入必须先展开再校验: {path}",
     "Unsupported file type: {path}": "不支持的文件类型: {path}",

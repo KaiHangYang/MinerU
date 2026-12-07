@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import unicodedata
 from typing import cast
 
 try:
@@ -66,23 +67,43 @@ class FTSManager:
                     "INSERT INTO fts_contents (sha256, tier, text, title, author) VALUES (?, ?, ?, ?, ?)",
                     (sha256, tier, tokenized, title or "", author or ""),
                 ),
+                ("DELETE FROM fts_rebuild_queue WHERE sha256=?", (sha256,)),
             ]
         )
 
-    async def search(self, query: str, limit: int = 200) -> list[FtsContentSearchRow]:
-        tokens = _sanitize_query_tokens(tokenize_for_query(query))
-        if not tokens:
+    async def search(
+        self,
+        query: str,
+        limit: int = 200,
+        *,
+        file_type: str | None = None,
+        tiers: tuple[Tier, ...] | None = None,
+    ) -> list[FtsContentSearchRow]:
+        """按相关性检索正文，在候选上限之前应用文档类型和解析档位。"""
+        tokens = _literal_query_tokens(tokenize_for_query(query))
+        if not tokens or tiers == ():
             return []
-        fts_query = " ".join(tokens)
+        filters = [
+            "fts_contents MATCH ?",
+            "sha256 NOT IN (SELECT sha256 FROM fts_rebuild_queue)",
+        ]
+        params: list[str | int] = [" ".join(tokens)]
+        if file_type:
+            filters.append("EXISTS (SELECT 1 FROM docs WHERE docs.sha256 = fts_contents.sha256 AND docs.file_type = ?)")
+            params.append(file_type.lower())
+        if tiers is not None:
+            placeholders = ", ".join("?" for _ in tiers)
+            filters.append(f"tier IN ({placeholders})")
+            params.extend(tiers)
+        where = " AND ".join(filters)
         try:
             return cast(
                 list[FtsContentSearchRow],
                 await self.db.fetchall(
                     "SELECT sha256, title, author, tier, "
                     "snippet(fts_contents, 2, '<mark>', '</mark>', '...', 40) AS snippet, rank "
-                    "FROM fts_contents WHERE fts_contents MATCH ? "
-                    "ORDER BY rank LIMIT ?",
-                    (fts_query, limit),
+                    f"FROM fts_contents WHERE {where} ORDER BY rank LIMIT ?",
+                    (*params, limit),
                 ),
             )
         except Exception:
@@ -93,7 +114,13 @@ class FTSManager:
         return cast(Tier | None, row["tier"]) if row else None
 
     async def delete(self, sha256: str) -> None:
-        await self.db.execute("DELETE FROM fts_contents WHERE sha256=?", (sha256,))
+        """同时移除正文索引和待迁移标记，防止已失效文档被重新索引。"""
+        await self.db.execute_atomic(
+            [
+                ("DELETE FROM fts_contents WHERE sha256=?", (sha256,)),
+                ("DELETE FROM fts_rebuild_queue WHERE sha256=?", (sha256,)),
+            ]
+        )
 
     # ── fts_filenames ────────────────────────────────────────────
 
@@ -110,10 +137,10 @@ class FTSManager:
 
     async def search_filenames(self, query: str, limit: int | None = 50) -> list[FtsFilenameSearchRow]:
         """仅对文件名查询的最后一个词默认启用前缀匹配；None 获取完整候选快照。"""
-        tokens = _sanitize_query_tokens(tokenize_for_query(query))
+        tokens = _literal_query_tokens(tokenize_for_query(query))
         if not tokens:
             return []
-        if not query.rstrip().endswith("*"):
+        if not tokens[-1].endswith("*"):
             tokens[-1] += "*"
         fts_query = " ".join(tokens)
         sql = (
@@ -140,14 +167,28 @@ class FTSManager:
 # ── helpers ────────────────────────────────────────────────────────
 
 
-def _sanitize_query_tokens(tokenized: str) -> list[str]:
-    """Remove special characters and FTS5 operators from query tokens."""
-    safe: list[str] = []
-    for t in tokenized.split():
-        t = t.strip().replace('"', "").replace(".", "").replace("-", "")
-        if t and t.upper() not in ("AND", "OR", "NOT", "NEAR"):
-            safe.append(t)
-    return safe
+def _literal_query_tokens(tokenized: str) -> list[str]:
+    """将检索词转为 FTS5 引号字面量，前缀星号保留在引号外。
+
+    字面量仍按既有 unicode61 索引分词，标点不保证参与匹配。
+    """
+    terms: list[str] = []
+    for token in tokenized.split():
+        term = token.rstrip("*")
+        prefix = term != token
+        if not term:
+            # Jieba 会把末尾星号分成独立词项，需将其接回前一个有效词项。
+            if terms and not terms[-1].endswith("*"):
+                terms[-1] += "*"
+            continue
+        # unicode61 索引以字母、数字和私用字符组成词项，跳过独立标点。
+        if not any(char.isalnum() or unicodedata.category(char) == "Co" for char in term):
+            continue
+        # 加引号后操作符同名词也只是普通检索词，无需过滤 AND、OR、NOT、NEAR。
+        escaped = term.replace('"', '""')
+        suffix = "*" if prefix else ""
+        terms.append(f'"{escaped}"{suffix}')
+    return terms
 
 
 MAX_FTS_CHARS = 30_000

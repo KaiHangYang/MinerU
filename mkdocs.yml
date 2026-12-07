@@ -1,3 +1,5 @@
+# Keep Python-tagged icon callables separate for readers that use yaml.safe_load.
+INHERIT: docs/.material-icons.yml
 site_name: MinerU
 site_url: https://opendatalab.github.io/MinerU
 repo_name: opendatalab/MinerU
@@ -21,11 +23,14 @@ theme:
   icon:
     repo: fontawesome/brands/github
   name: material
+  custom_dir: docs/.overrides
+  font: false
   palette:
     # Palette toggle for automatic mode
     - media: "(prefers-color-scheme)"
-      scheme: default
-      primary: black
+      scheme: slate
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-auto
         name: Switch to light mode
@@ -33,7 +38,8 @@ theme:
     # Palette toggle for light mode
     - media: "(prefers-color-scheme: light)"
       scheme: default
-      primary: black
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-7
         name: Switch to dark mode
@@ -41,7 +47,8 @@ theme:
     # Palette toggle for dark mode
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
-      primary: black
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-4
         name: Switch to system preference
@@ -54,6 +61,9 @@ theme:
     - navigation.expand
     - navigation.footer
     - navigation.tabs
+    - navigation.tabs.sticky
+    # Use native prefetch/prerender in .overrides/main.html. Material navigation.instant
+    # and navigation.instant.prefetch conflict with contextual language links in i18n 1.3.1.
     - navigation.sections
     - navigation.path
     - navigation.indexes
@@ -61,6 +71,9 @@ theme:
     - navigation.tracking
     - search.suggest
     - toc.follow
+
+extra_css:
+  - stylesheets/extra.css
 
 extra:
   analytics:
@@ -85,47 +98,38 @@ extra:
 
 copyright: © 2024 - 2026 MinerU. All Rights Reserved.
 
-# 复用公共导航项，中文仅覆盖在线演示的目标地址。
+# 中英文共用统一导航结构，由 nav_translations 翻译中文条目。
 nav:
-  - Home:
-    - &nav_home
-      "MinerU": index.md
-    - &nav_quick_start
-      Quick Start:
-      - Quick Start: quick_start/index.md
-      - Extension Modules: quick_start/extension_modules.md
-      - Docker Deployment: quick_start/docker_deployment.md
-    - &nav_usage
-      Usage:
+  - Home: index.md
+  - Quick Start: quick_start/index.md
+  - Usage:
       - Usage: usage/index.md
-      - Quick Usage: usage/quick_usage.md
+      - WebUI: usage/webui.md
+      - Document Library and Agents: usage/quick_usage.md
+      - CLI Tools: usage/cli_tools.md
+      - Third-party Integrations: usage/integrations.md
+  - Deployment:
+      - Deployment: deployment/index.md
       - Tiers and Runtimes: usage/tiers.md
+      - Extension Modules: quick_start/extension_modules.md
+      - Models and Configuration: usage/model_source.md
+      - Docker Deployment: quick_start/docker_deployment.md
+      - Router Deployment: deployment/router.md
+      - GPU and Engine Parameters: usage/advanced_cli_parameters.md
+  - Reference:
+      - Reference: reference/index.md
       - Python SDK: usage/sdk_api.md
-      - V1 HTTP API: usage/http_api.md
+      - First HTTP Request: usage/http_api.md
       - Tasks API: usage/tasks.md
       - Synchronous File Parse: usage/file_parse.md
-      - Legacy Platforms (MinerU <4): usage/compatibility.md
-      - Model Source: usage/model_source.md
-      - CLI Tools: usage/cli_tools.md
-      - Advanced CLI Parameters: usage/advanced_cli_parameters.md
-      - Third-party Integrations: usage/integrations.md
-    - &nav_reference
-      Reference:
-      - Reference: reference/index.md
-      - Migration to 4.0: reference/migration_4.md
-      - Migration to 4.1: reference/migration_4_1.md
       - Output File Format: reference/output_files.md
       - Developer Reference: reference/development.md
+      - Migration to 4.0: reference/migration_4.md
+      - Migration to 4.1: reference/migration_4_1.md
+      - Legacy Platforms (MinerU <4): usage/compatibility.md
       - Changelog: reference/changelog.md
-    - &nav_faq
-      FAQ:
-      - FAQ: faq/index.md
-    - Demo: https://huggingface.co/spaces/opendatalab/MinerU
-  - *nav_quick_start
-  - *nav_usage
-  - *nav_reference
-  - *nav_faq
-  - Demo: https://huggingface.co/spaces/opendatalab/MinerU
+  - FAQ: faq/index.md
+  - Demo: demo/index.md
 
 
 plugins:
@@ -143,37 +147,27 @@ plugins:
         - locale: zh
           name: 中文
           build: true
-          nav:
-            - Home:
-              - *nav_home
-              - *nav_quick_start
-              - *nav_usage
-              - *nav_reference
-              - *nav_faq
-              - Demo: https://www.modelscope.cn/studios/OpenDataLab/MinerU
-            - *nav_quick_start
-            - *nav_usage
-            - *nav_reference
-            - *nav_faq
-            - Demo: https://www.modelscope.cn/studios/OpenDataLab/MinerU
           nav_translations:
             Home: 主页
             Quick Start: 快速入门
             Extension Modules: 扩展模块安装
-            Docker Deployment: Docker部署
+            Docker Deployment: Docker 部署
+            Deployment: 部署与运维
+            Router Deployment: Router 部署
             Usage: 使用指南
-            Quick Usage: 基础使用
+            Document Library and Agents: 文档库与 Agent 阅读
+            WebUI: WebUI 操作指南
             CLI Tools: 命令行工具
             Tiers and Runtimes: 档位与运行环境
             Python SDK: Python SDK
-            V1 HTTP API: V1 HTTP API
+            First HTTP Request: 第一次 HTTP 请求
             Tasks API: Tasks 异步接口
             Synchronous File Parse: 单文件同步解析
             Legacy Platforms (MinerU <4): 旧平台适配（MinerU <4）
             Migration to 4.0: 迁移到 4.0
             Migration to 4.1: 迁移到 4.1
-            Model Source: 模型源配置
-            Advanced CLI Parameters: 命令行进阶参数
+            Models and Configuration: 模型下载与配置
+            GPU and Engine Parameters: GPU 与引擎参数
             Third-party Integrations: 第三方集成
             Developer Reference: 开发参考
             FAQ: 常见问题解答
@@ -184,13 +178,18 @@ plugins:
   - mkdocs-video
 
 markdown_extensions:
-  - admonition
-  - pymdownx.details
-  - attr_list
-  - def_list
-  - gfm_admonition
-  - pymdownx.highlight:
-      use_pygments: true
-  - pymdownx.superfences
-  - pymdownx.tasklist:
-      custom_checkbox: true
+  admonition: {}
+  pymdownx.details: {}
+  attr_list: {}
+  def_list: {}
+  gfm_admonition: {}
+  pymdownx.highlight:
+    use_pygments: true
+  pymdownx.superfences: {}
+  pymdownx.tasklist:
+    custom_checkbox: true
+  md_in_html: {}
+  pymdownx.tabbed:
+    alternate_style: true
+  toc:
+    permalink: true

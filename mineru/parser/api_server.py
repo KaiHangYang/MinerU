@@ -54,8 +54,9 @@ from ..filetypes import (
 from ..types import DeploymentTier, PageInfo, Tier, select_default_task_tier
 from ..utils.async_utils import drain_future, run_sync
 from ..model.runtime.ownership import RuntimeOwner, runtime_owner
-from ..model.vlm.errors import is_fatal_engine_error
+from ..model.vlm.errors import EngineNotReadyError, is_fatal_engine_error
 from ..utils.logger import configure_global_log_level
+from ..utils.server import ServerWithDocs
 from ..utils.stdio import configure_standard_streams
 from ..version import __version__
 from . import parse_async
@@ -70,7 +71,9 @@ from .page_range import (
     format_page_range as _compact_page_numbers,
 )
 from .process_control import ManagedProcessControlWatcher
+from .execution_limits import DEFAULT_TASK_TIMEOUT_SECONDS, ExecutionLease, ExecutionReporter, validate_timeout
 from .server_tiers import model_tier_for_server_tiers, parse_server_tier, resolve_server_tiers
+from .url_source import UrlSourceTransport
 from .tier import (
     ParserRuntimeOptions,
     TierDependencyError,
@@ -180,9 +183,15 @@ def _http_exception_error(exc: HTTPException) -> ErrorDetail:
 
 class HealthFeatures(BaseModel):
     model_config = _PYDANTIC_CONFIG
-    webhook: bool = False
     task_output_formats: list[TaskOutputFormat] = Field(default_factory=lambda: list(TASK_OUTPUT_FORMATS))
     sources: list[Literal["upload", "url"]] = Field(default_factory=lambda: ["upload", "url"])
+
+
+class HealthRuntime(BaseModel):
+    """只展示服务进程已确定的默认模式，不代表每个模型的实际 provider。"""
+
+    model_config = _PYDANTIC_CONFIG
+    device: Literal["cpu", "gpu"]
 
 
 class HealthResponse(BaseModel):
@@ -190,6 +199,7 @@ class HealthResponse(BaseModel):
     status: str = "ok"
     version: str
     features: HealthFeatures = Field(default_factory=HealthFeatures)
+    runtime: HealthRuntime | None = None
 
 
 # ── Models API ───────────────────────────────────────────────────────
@@ -788,7 +798,11 @@ def _discard_unfinished_output(rec: _ExecutionRecord) -> None:
 class ExecutionStore:
     """管理本地单文件执行、并发名额及结果保留期。"""
 
-    def __init__(self, concurrency: int = 1, retention_seconds: int = 86400) -> None:
+    def __init__(
+        self, concurrency: int = 1, retention_seconds: int = 86400, *,
+        task_timeout_seconds: float = DEFAULT_TASK_TIMEOUT_SECONDS,
+        execution_reporter: ExecutionReporter | None = None,
+    ) -> None:
         """初始化本应用执行状态、准备限流与解析信号量。"""
         self.retention_seconds = retention_seconds
         self._jobs_created = 0
@@ -803,6 +817,57 @@ class ExecutionStore:
         self._completion_events: dict[str, asyncio.Event] = {}
         self._closing = False
         self.runtime_owner = RuntimeOwner()
+        self.task_timeout_seconds = validate_timeout(task_timeout_seconds, "task_timeout_seconds")
+        self.execution_reporter = execution_reporter
+        self._execution_leases: dict[str, ExecutionLease] = {}
+        self._deadline_task: asyncio.Task[None] | None = None
+        self._timeout_error: ErrorDetail | None = None
+
+    def _begin_execution(self, rec: _ExecutionRecord) -> None:
+        """取得解析名额后计时；排队、上传及模型预加载不消耗执行预算。"""
+        lease = ExecutionLease(rec.id, rec.request.file_id, time.monotonic() + self.task_timeout_seconds)
+        self._execution_leases[rec.id] = lease
+        if self.execution_reporter is not None:
+            self.execution_reporter.execution_started(lease)
+        if self._deadline_task is None or self._deadline_task.done():
+            self._deadline_task = asyncio.create_task(self._watch_deadlines(), name="mineru-execution-deadlines")
+
+    def _end_execution(self, execution_id: str) -> None:
+        """只在实际执行及清理结束时撤销期限，不能用公开 canceled 状态代替。"""
+        if self._execution_leases.pop(execution_id, None) is not None and self.execution_reporter is not None:
+            self.execution_reporter.execution_finished(execution_id)
+
+    async def _watch_deadlines(self) -> None:
+        """独立 API 也发布超时失败；托管父进程另外监督事件循环失效场景。"""
+        while self._execution_leases and self._timeout_error is None:
+            now = time.monotonic()
+            expired = {
+                key for key, lease in self._execution_leases.items()
+                if lease.deadline <= now and key in self._tasks and not self._tasks[key].done()
+            }
+            if expired:
+                self._fail_timeout(expired)
+                return
+            await asyncio.sleep(min(0.25, self.task_timeout_seconds))
+
+    def _fail_timeout(self, expired: set[str]) -> None:
+        """先发布终态并拒绝接单，再请求取消；不等待可能卡住的同步清理。"""
+        self._timeout_error = ErrorDetail(code="task_timeout", message="Task execution exceeded its time limit")
+        if self.execution_reporter is not None:
+            for execution_id in expired:
+                self.execution_reporter.execution_timed_out(self._execution_leases[execution_id])
+        logger.error("Parse worker execution timeout: execution_ids=%s limit=%ss", sorted(expired), self.task_timeout_seconds)
+        for execution_id, task in tuple(self._tasks.items()):
+            rec = self._executions[execution_id]
+            if rec.status not in {"completed", "failed", "canceled"}:
+                rec.status = "failed"
+                rec.error = ErrorDetail(
+                    code="task_timeout" if execution_id in expired else "worker_restarted",
+                    message="Task execution timed out" if execution_id in expired else "Worker became unavailable",
+                )
+                _discard_unfinished_output(rec)
+            if not task.done() and not task.cancelling():
+                task.cancel()
 
     def fail_engine(self, message: str) -> None:
         """标记本应用未结束执行的引擎错误，并沿原边界取消和排空任务。"""
@@ -821,10 +886,15 @@ class ExecutionStore:
 
     def require_ready(self) -> None:
         """健康和提交入口共用引擎死亡状态及现有错误封装。"""
+        if self._timeout_error is not None:
+            raise_api_error(503, code=self._timeout_error.code, message=self._timeout_error.message)
         message = self.runtime_owner.engine_error
         if message is not None:
             self.fail_engine(message)
             raise_api_error(503, code="engine_dead", message=message)
+        unavailable = self.runtime_owner.engine_unavailable
+        if unavailable is not None:
+            raise_api_error(503, code="engine_unavailable", message=unavailable)
 
     def start_task(
         self,
@@ -856,7 +926,8 @@ class ExecutionStore:
                 else:
                     await self._semaphore.acquire()
                     acquired = True
-                if rec.status == "pending":
+                if rec.status == "pending" and not self._closing:
+                    self._begin_execution(rec)
                     await operation()
             except asyncio.CancelledError:
                 if rec.status != "failed":
@@ -865,6 +936,7 @@ class ExecutionStore:
             finally:
                 rec.prepared_input = None
                 if acquired:
+                    self._end_execution(rec.id)
                     self._semaphore.release()
                 runtime_owner.reset(token)
 
@@ -907,6 +979,8 @@ class ExecutionStore:
     async def shutdown(self) -> None:
         """停止接单并等待所有任务清理，再释放应用持有的推理运行时。"""
         self._closing = True
+        if self._deadline_task is not None:
+            self._deadline_task.cancel()
         tasks = list(self._tasks.items())
         for job_id, task in tasks:
             if not task.done():
@@ -916,6 +990,8 @@ class ExecutionStore:
                 if not task.cancelling():
                     task.cancel()
         try:
+            if self._deadline_task is not None:
+                await asyncio.gather(self._deadline_task, return_exceptions=True)
             await drain_future(asyncio.gather(*(task for _, task in tasks), return_exceptions=True))
         finally:
             from ..model.runtime.ownership import release_runtime_owner
@@ -1156,7 +1232,9 @@ async def _extract_bytes(
             raise ValueError("File has no content")
         return _ExtractedSource(file_store.read_blob(sha))
     if isinstance(source, _UrlSource):
-        async with httpx.AsyncClient(timeout=url_timeout) as cli:
+        async with httpx.AsyncClient(
+            timeout=url_timeout, transport=UrlSourceTransport(), trust_env=False, follow_redirects=False
+        ) as cli:
             # 流式读取并在超过 max_url_bytes 时中止，避免无上限响应被整包缓冲进内存。
             async with cli.stream("GET", source.url) as r:
                 r.raise_for_status()
@@ -1365,16 +1443,21 @@ def _require_model_preload_ready(request: Request) -> None:
 @_router.get(
     "/health",
     response_model=HealthResponse,
+    response_model_exclude_none=True,
     status_code=status.HTTP_200_OK,
     responses={503: {"model": ErrorResponse}},
     tags=["Health"],
 )
 async def get_health(request: Request) -> HealthResponse:
-    """Health check endpoint."""
+    """只读健康状态与已发布设备快照，不在请求中触发选型或模型初始化。"""
+    from ..model.runtime.device_state import cached_runtime_device
+
     _require_model_preload_ready(request)
+    runtime = cached_runtime_device()
     return HealthResponse(
         version=__version__,
         features=HealthFeatures(),
+        runtime=HealthRuntime(device=runtime.device) if runtime is not None else None,
     )
 
 
@@ -1755,6 +1838,50 @@ def _preload_server_models(tier: DeploymentTier, *, vlm_config: VlmConfig | None
 _SHUTDOWN_FORCE_EXIT_SEC = 30.0
 
 
+_ENGINE_HEALTH_INTERVAL_SECONDS = 5.0
+_ENGINE_HEALTH_TIMEOUT_SECONDS = 5.0
+_ENGINE_HEALTH_MONITOR = "api-engine-health-monitor"
+
+
+def _probe_initialized_engines(owner: RuntimeOwner) -> None:
+    """只在应用已有可探测运行时后访问缓存，Flash 和惰性模型不因探测加载。"""
+    if not owner.has_engine_health_probe or owner.closed:
+        return
+    from ..model.vlm.runtime import ModelSingleton
+
+    ModelSingleton().probe_owner_health(owner, _ENGINE_HEALTH_TIMEOUT_SECONDS)
+
+
+async def _refresh_engine_health(store: ExecutionStore) -> bool:
+    """刷新一次健康并返回是否仍可继续探测；未加载 VLM 时不创建工作线程。"""
+    owner = store.runtime_owner
+    try:
+        if owner.has_engine_health_probe:
+            await run_sync(_probe_initialized_engines, owner)
+    except EngineNotReadyError:
+        owner.set_engine_unavailable(_ENGINE_HEALTH_MONITOR, None)
+    except Exception as exc:
+        if is_fatal_engine_error(exc):
+            store.fail_engine(str(exc))
+            return False
+        logger.exception("Runtime health monitoring failed")
+        owner.set_engine_unavailable(_ENGINE_HEALTH_MONITOR, str(exc) or type(exc).__name__)
+    else:
+        owner.set_engine_unavailable(_ENGINE_HEALTH_MONITOR, None)
+    if owner.engine_error is not None:
+        store.fail_engine(owner.engine_error)
+        return False
+    return True
+
+
+async def _monitor_engine_health(store: ExecutionStore) -> None:
+    """周期检查已加载引擎，暂时不可用不取消在途任务，死亡沿既有边界排空。"""
+    while True:
+        await asyncio.sleep(_ENGINE_HEALTH_INTERVAL_SECONDS)
+        if not await _refresh_engine_health(store):
+            return
+
+
 def _start_force_exit_timer(
     seconds: float = _SHUTDOWN_FORCE_EXIT_SEC,
     *,
@@ -1785,6 +1912,8 @@ def create_app(
     preload_models: bool = False,
     vlm_config: VlmConfig | None = None,
     retention_seconds: int | None = None,
+    task_timeout_seconds: float = DEFAULT_TASK_TIMEOUT_SECONDS,
+    execution_reporter: ExecutionReporter | None = None,
 ) -> FastAPI:
     """Create a FastAPI application implementing the MinerU v1 REST API.
 
@@ -1816,7 +1945,12 @@ def create_app(
         Initialize the VLM client and local Hybrid models at startup. Ignored for Flash.
     vlm_config:
         Complete VLM connection configuration override; defaults to global model.vlm settings.
+    task_timeout_seconds:
+        单文件取得执行名额后的最大执行秒数，默认 3600；上传、排队和启动预加载不计入。
+    execution_reporter:
+        托管宿主可显式接收实际执行与清理生命周期；普通内嵌调用无需提供。
     """
+    task_timeout_seconds = validate_timeout(task_timeout_seconds, "task_timeout_seconds")
     retention_seconds = resolve_retention_seconds(retention_seconds)
     upload_dir = upload_dir or ""
     vlm_config = (vlm_config if vlm_config is not None else get_config().model.vlm).model_copy(deep=True)
@@ -1859,6 +1993,7 @@ def create_app(
         file_store.claim_directory()
         application.state.task_store.start()
         collection_task: asyncio.Task[None] | None = None
+        engine_health_task: asyncio.Task[None] | None = None
 
         async def collect_loop() -> None:
             """每五分钟扫描，先清理终态元数据，再释放无引用文件。"""
@@ -1895,9 +2030,15 @@ def create_app(
                         _preload_tier,
                         preload_result.engine,
                     )
+            # 预加载后先发布真实健康状态，不能在首次后台探测完成前短暂宣称可用。
+            if await _refresh_engine_health(execution_store):
+                engine_health_task = asyncio.create_task(_monitor_engine_health(execution_store), name="mineru-engine-health")
             yield
         finally:
             runtime_owner.reset(token)
+            if engine_health_task is not None:
+                engine_health_task.cancel()
+                await drain_future(asyncio.gather(engine_health_task, return_exceptions=True))
             if collection_task is not None:
                 collection_task.cancel()
                 await asyncio.gather(collection_task, return_exceptions=True)
@@ -1983,7 +2124,10 @@ def create_app(
     application.state.vlm_config = vlm_config
     application.state.model_preload_error = None
     FileStore(_upload_dir, retention_seconds=retention_seconds).install(application.state)
-    ExecutionStore(concurrency=concurrency, retention_seconds=retention_seconds).install(application.state)
+    ExecutionStore(
+        concurrency=concurrency, retention_seconds=retention_seconds,
+        task_timeout_seconds=task_timeout_seconds, execution_reporter=execution_reporter,
+    ).install(application.state)
     application.add_middleware(GZipMiddleware, minimum_size=1000)
 
     @application.exception_handler(ApiServerError)
@@ -2109,6 +2253,8 @@ def _build_server_log_config(log_level: str) -> dict[str, Any]:
     type=int,
     help="Timeout in seconds for url source downloads (default: 60)",
 )
+@click.option("--task-timeout", default=DEFAULT_TASK_TIMEOUT_SECONDS, type=click.IntRange(min=1),
+              help="Maximum execution seconds per file, excluding queue time (default: 3600).")
 @click.option(
     "--max-url-bytes",
     default=_MAX_URL_BYTES_DEFAULT,
@@ -2164,6 +2310,7 @@ def main(
     vlm_max_concurrency: int | None,
     log_level: str | None,
     retention_seconds: int | None = None,
+    task_timeout: int = DEFAULT_TASK_TIMEOUT_SECONDS,
 ) -> None:
     """合并显式 VLM 参数后启动 MinerU v1 REST API 服务，不修改全局配置。"""
     configure_standard_streams()
@@ -2213,6 +2360,8 @@ def main(
             preload_models=preload_models,
             vlm_config=vlm_settings,
             retention_seconds=retention_seconds,
+            task_timeout_seconds=task_timeout,
+            execution_reporter=control_watcher,
         )
     except ParseServerStartupError as exc:
         if control_watcher is not None:
@@ -2230,12 +2379,15 @@ def main(
         log_level=server_log_level,
         log_config=_build_server_log_config(server_log_level),
     )
-    server = uvicorn.Server(config)
+    server = ServerWithDocs(config, docs_path="/docs" if application.openapi_url is not None else None)
     server_ref[0] = server
     if shutdown_requested.is_set():
         server.should_exit = True
     try:
         server.run()
+    except KeyboardInterrupt:
+        # Uvicorn 关闭后会重新触发 SIGINT；在服务边界消费正常中断，避免 Click 转为 Abort。
+        pass
     finally:
         if control_watcher is not None:
             control_watcher.close()

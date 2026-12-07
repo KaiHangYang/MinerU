@@ -67,6 +67,39 @@ def test_programmatic_max_pages_validation(value: object) -> None:
         ranges.validate_max_pages(value)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("external", [False, True])
+@pytest.mark.parametrize(("env", "args", "expected"), [
+    (None, [], None),
+    ("3", [], 3),
+    ("3", ["--concurrency", "1"], 1),
+    ("invalid", ["--api-server-concurrency", "4"], 4),
+])
+def test_webui_concurrency_from_cli(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, external: bool, env: str | None, args: list[str], expected: int | None
+) -> None:
+    """经过真实 CLI 与启动函数验证两种模式、旧别名和显式值的优先级。"""
+    if env is None:
+        monkeypatch.delenv("MINERU_WEBUI_CONCURRENCY", raising=False)
+    else:
+        monkeypatch.setenv("MINERU_WEBUI_CONCURRENCY", env)
+    router = Mock()
+    cap = V1ServerCapabilities("test", ("flash",), ("default",), ("upload",))
+    client = SimpleNamespace(discover=AsyncMock(), capabilities=cap)
+    build = Mock(return_value=Mock(_mineru_kit_launch_kwargs={}))
+    monkeypatch.setattr(gradio_app, "ManagedLocalRouter", router)
+    monkeypatch.setattr(gradio_app, "V1ArtifactClient", Mock(return_value=client))
+    monkeypatch.setattr(gradio_app, "build_gradio_app", build)
+    url_args = ["--api-url", "http://remote.test"] if external else []
+    result = CliRunner().invoke(app, ["webui", "--output-dir", str(tmp_path), *url_args, *args])
+    assert result.exit_code == 0, result.output
+    limit = expected if external or expected is not None else 1
+    assert build.call_args.kwargs["conversion_concurrency"] == limit
+    if external:
+        router.assert_not_called()
+    else:
+        assert router.call_args.kwargs["concurrency"] == limit
+
+
 def test_launch_forwards_limit_and_versioned_assets(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """验证外部 API 已有 Flash 时不启动本地服务，并传入页数上限和资源参数。"""
     capabilities = V1ServerCapabilities("http://127.0.0.1:1", ("flash", "standard"), ("zip",), ("file_id",))
@@ -74,7 +107,7 @@ def test_launch_forwards_limit_and_versioned_assets(monkeypatch: pytest.MonkeyPa
     demo = SimpleNamespace(launch=Mock(), _mineru_kit_launch_kwargs={"css": "test-css", "js": "test-js"})
     build = Mock(return_value=demo)
     managed_server = Mock()
-    monkeypatch.setattr(gradio_app, "ManagedLocalApiServer", managed_server)
+    monkeypatch.setattr(gradio_app, "ManagedLocalRouter", managed_server)
     monkeypatch.setattr(gradio_app, "V1ArtifactClient", Mock(return_value=client))
     monkeypatch.setattr(gradio_app, "build_gradio_app", build)
     gradio_app.launch_gradio(
@@ -101,7 +134,7 @@ def test_launch_forwards_managed_options_and_stops_server(monkeypatch: pytest.Mo
     """验证无远程地址时托管 API server 沿用配置、不禁用档位并在退出时停止。"""
     captured: dict[str, object] = {}
 
-    class FakeManagedLocalApiServer:
+    class FakeManagedLocalRouter:
         """记录托管 API server 的构造参数和生命周期。"""
 
         def __init__(self, **kwargs: object) -> None:
@@ -120,7 +153,7 @@ def test_launch_forwards_managed_options_and_stops_server(monkeypatch: pytest.Mo
     capabilities = V1ServerCapabilities("http://127.0.0.1:18000", ("flash", "standard"), ("zip",), ("file_id",))
     client = SimpleNamespace(discover=AsyncMock(return_value=capabilities), capabilities=capabilities)
     demo = SimpleNamespace(launch=Mock(), _mineru_kit_launch_kwargs={})
-    monkeypatch.setattr(gradio_app, "ManagedLocalApiServer", FakeManagedLocalApiServer)
+    monkeypatch.setattr(gradio_app, "ManagedLocalRouter", FakeManagedLocalRouter)
     monkeypatch.setattr(gradio_app, "V1ArtifactClient", Mock(return_value=client))
     monkeypatch.setattr(gradio_app, "build_gradio_app", Mock(return_value=demo))
 
@@ -141,6 +174,7 @@ def test_launch_forwards_managed_options_and_stops_server(monkeypatch: pytest.Mo
     assert captured["options"] == {
         "tier": "standard",
         "concurrency": 2,
+        "task_timeout_seconds": 3600,
         "disable_image_analysis": False,
         "preload_models": False,
         "api_key": None,
@@ -158,6 +192,7 @@ def test_launch_remote_preserves_capabilities_without_local_fallback(
     events: list[str] = []
     failure = V1ArtifactError("startup failure", code="server_start_failed")
     remote_cap = V1ServerCapabilities("http://remote.test", remote_tiers, ("default",), ("upload",))
+
     async def discover_remote() -> V1ServerCapabilities:
         """记录主服务完成能力发现的时间点。"""
         events.append("remote")
@@ -176,7 +211,7 @@ def test_launch_remote_preserves_capabilities_without_local_fallback(
         demo.launch.side_effect = failure
     monkeypatch.setenv("MINERU_API_KEY", "remote-secret")
     monkeypatch.setattr(gradio_app, "V1ArtifactClient", factory)
-    monkeypatch.setattr(gradio_app, "ManagedLocalApiServer", server_factory)
+    monkeypatch.setattr(gradio_app, "ManagedLocalRouter", server_factory)
     monkeypatch.setattr(gradio_app, "build_gradio_app", build)
     options = {
         "api_url": remote_cap.base_url,
@@ -311,20 +346,27 @@ def test_metadata_does_not_read_non_pdf(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_native_range_components_and_frontend_only_events(tmp_path: Path) -> None:
-    """双滑块联动与档位切换不请求 Python，公开转换输入在页码之后增加 OCR 开关。"""
+    """选页手势原子提交且不请求 Python，公开转换输入仍保持四个参数。"""
     capabilities = V1ServerCapabilities("http://127.0.0.1:1", ("flash", "standard"), ("zip",), ("file_id",))
     demo = gradio_app.build_gradio_app(Mock(), capabilities, output_root=tmp_path, max_pages=20, enable_example=False)
-    sliders = [block for block in demo.blocks.values() if block.__class__.__name__ == "Slider"]
-    assert len(sliders) == 3
-    assert sliders[1].elem_classes == ["mineru-page-handle-a"]
-    assert sliders[2].elem_classes == ["mineru-page-handle-b"]
-    for slider in sliders[1:]:
-        assert slider.step == 1 and slider.precision == 0
-        events = [event for event in demo.config["dependencies"] if (slider._id, "input") in event["targets"]]
-        assert len(events) == 1 and events[0]["backend_fn"] is False and events[0]["queue"] is False
-        assert events[0]["trigger_mode"] == "always_last"
-        assert len(events[0]["targets"]) == 5
-        assert events[0]["outputs"][:2] == [sliders[1]._id, sliders[2]._id]
+    control = next(block for block in demo.blocks.values() if "mineru-page-control" in (block.elem_classes or []))
+    assert control.__class__.__name__ == "HTML"
+    assert control.html_template.count('type="range"') == 2
+    events = [event for event in demo.config["dependencies"] if (control._id, "input") in event["targets"]]
+    assert len(events) == 1 and events[0]["backend_fn"] is False and events[0]["queue"] is False
+    assert events[0]["trigger_mode"] == "always_last"
+    assert len(events[0]["targets"]) == 9
+    assert events[0]["outputs"][0] == control._id
+    numbers = [block for block in demo.blocks.values() if "mineru-page-number" in (block.elem_classes or [])]
+    assert len(numbers) == 2
+    for number in numbers:
+        assert number.minimum == 1 and number.precision == 0
+        events = [event for event in demo.config["dependencies"] if (number._id, "blur") in event["targets"]]
+        assert len(events) == 1 and (number._id, "submit") in events[0]["targets"]
+        assert events[0]["backend_fn"] is False and events[0]["queue"] is False
+    preset = next(block for block in demo.blocks.values() if "mineru-page-preset" in (block.elem_classes or []))
+    preset_event = next(event for event in demo.config["dependencies"] if (preset._id, "click") in event["targets"])
+    assert preset_event["backend_fn"] is False and preset_event["queue"] is False
     handler = next(fn for fn in demo.fns.values() if fn.name == "convert_handler")
     assert len(handler.inputs) == 4
     assert handler.inputs[2].__class__.__name__ == "Textbox" and handler.inputs[2].visible is False
@@ -356,3 +398,17 @@ def test_frontend_page_range_state_machine() -> None:
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_frontend_tier_capsule_interactions() -> None:
+    """执行胶囊交互回归，覆盖吸附、整数提交、文件锁档竞态及缺档服务。"""
+    node = shutil.which("node")
+    assert node is not None
+    subprocess.run([node, str(Path(__file__).with_name("test_kit_gradio_tier.cjs"))], check=True)
+
+
+def test_frontend_page_range_gestures() -> None:
+    """执行真实手势控制器，验证最近端点选择、连续拖动、原子提交和取消竞态。"""
+    node = shutil.which("node")
+    assert node is not None
+    subprocess.run([node, str(Path(__file__).with_name("test_kit_gradio_page_control.cjs"))], check=True)

@@ -23,6 +23,7 @@ from ..config import Config, ConfigSource, LogConfig, LogLevel, _mineru_home, ge
 from ..errors import MineruError, error_response, http_status_for
 from ..utils.async_utils import drain_future
 from ..utils.logger import configure_global_log_level
+from ..utils.server import ServerWithDocs
 from ..utils.stdio import configure_standard_streams
 from .endpoint import EndpointTransport, read_endpoint_file, remove_endpoint_file, uds_available, write_endpoint_file
 from .instance_lock import DoclibLockUnavailable, build_doclib_home_owned_message, doclib_home_lock
@@ -68,6 +69,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         from .background.watch import WatchLoop
         from .core.db import DatabaseManager
         from .core.fts import FTSManager
+        from .core.fts_content import migrate_fts_contents
         from .services.cleanup_svc import CleanupService
         from .services.config_svc import ConfigService
         from .services.ingest_svc import IngestService
@@ -89,6 +91,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         state.db_ready.set()
 
         state.fts = FTSManager(state.db)
+        await migrate_fts_contents(state.db, state.fts, data_dir=data_dir, latex_delimiters=cfg.render.latex_delimiters)
         state.config_svc = ConfigService(state.db)
         state.telemetry_svc = TelemetryService(TelemetryStore(state.db))
         await state.telemetry_svc.initialize()
@@ -106,7 +109,13 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             telemetry_svc=state.telemetry_svc,
         )
         state.parse_execution_svc = ParseExecutionService(
-            state.db, state.fts, state.config_svc, data_dir, health=state.health, telemetry_svc=state.telemetry_svc
+            state.db,
+            state.fts,
+            state.config_svc,
+            data_dir,
+            health=state.health,
+            latex_delimiters=cfg.render.latex_delimiters,
+            telemetry_svc=state.telemetry_svc,
         )
         state.scan_svc = ScanService(
             state.db,
@@ -393,6 +402,7 @@ class AppState:
         self.tcp_port: int | None = None
         self.config: Config | None = None
         self.discovery_cleanup: Callable[[], None] | None = None
+        self.shutdown: Callable[[], None] | None = None
 
 
 REQUIRED_SCHEMA_TABLES = {
@@ -402,6 +412,7 @@ REQUIRED_SCHEMA_TABLES = {
     "exclude_rules",
     "files",
     "fts_contents",
+    "fts_rebuild_queue",
     "fts_filenames",
     "parses",
     "parsing_rules",
@@ -565,7 +576,13 @@ def _run_server(cfg: Config, *, log_source: ConfigSource | Literal["provided"] =
             lifespan="on",
             timeout_keep_alive=cfg.doclib.tcp.timeout,
         )
-        server = uvicorn.Server(uv_config)
+        server = ServerWithDocs(uv_config, docs_path="/api/docs", docs_require_auth=True)
+
+        def request_shutdown() -> None:
+            """通过 Uvicorn 正常退出，确保 Windows 也会执行生命周期清理。"""
+            server.should_exit = True
+
+        app.state.doclib_state.shutdown = request_shutdown
 
         if uds_enabled:
             uds_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

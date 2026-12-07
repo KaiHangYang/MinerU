@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -21,6 +22,7 @@ class _AsyncClient:
     def __init__(self) -> None:
         """在运行时线程内创建同步观测信号和异步阻塞门。"""
         self.loop = asyncio.get_running_loop()
+        self.client = SimpleNamespace(health_probe_mode="none")
         self.active = 0
         self.peak = 0
         self.closed = False
@@ -63,6 +65,20 @@ class _AsyncClient:
         assert asyncio.get_running_loop() is self.loop
         assert self.active == 0
         self.closed = True
+
+
+@pytest.fixture
+def compatible_vllm_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """为引擎替身提供真实形态的兼容版本元数据，保留启动前检查。"""
+    from importlib.metadata import PackageNotFoundError
+    from types import SimpleNamespace
+
+    from mineru.model.vlm import engine_utils
+
+    versions = {"vllm": "0.29.0", "transformers": "5.23.0"}
+    monkeypatch.setattr(
+        engine_utils, "metadata", SimpleNamespace(version=versions.__getitem__, PackageNotFoundError=PackageNotFoundError)
+    )
 
 
 @pytest.fixture
@@ -248,7 +264,10 @@ def test_failed_initialization_does_not_poison_cache(monkeypatch: pytest.MonkeyP
         manager.shutdown()
 
 
-def test_vllm_sync_and_async_names_resolve_to_one_async_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_vllm_sync_and_async_names_resolve_to_one_async_engine(
+    monkeypatch: pytest.MonkeyPatch,
+    compatible_vllm_metadata: None,
+) -> None:
     """同步引擎名称在托管边界规范化，防止初始化两套 vLLM 权重。"""
     from mineru.model.vlm import runtime
 
@@ -275,7 +294,10 @@ def test_vllm_sync_and_async_names_resolve_to_one_async_engine(monkeypatch: pyte
         manager.shutdown()
 
 
-def test_real_model_factory_constructs_async_llm_on_owner_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_real_model_factory_constructs_async_llm_on_owner_loop(
+    monkeypatch: pytest.MonkeyPatch,
+    compatible_vllm_metadata: None,
+) -> None:
     """真实 MinerU 工厂必须在所属循环构造 AsyncLLM，并只关闭一次自有引擎。"""
     import sys
     from types import ModuleType
@@ -391,6 +413,12 @@ def test_vllm_runtime_uses_standard_progress_label(
 
     backend = object.__new__(VllmAsyncEngineVlmClient)
     backend.max_concurrency = 2
+    from mineru_vl_utils.vlm_client.vllm_health import VllmHealthProbe
+
+    async def check_health() -> None:
+        """本测试只验证进度与清理，声明替身引擎健康可用。"""
+
+    backend._health_probe = VllmHealthProbe(check_health)
 
     async def predict(image: Any, prompt: str = "", **kwargs: Any) -> str:
         """仅替换 GPU 单请求，保持真实异步批处理和布局回填。"""

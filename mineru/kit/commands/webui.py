@@ -10,10 +10,13 @@ import typer
 from packaging.specifiers import SpecifierSet
 
 from ...types import SERVER_STARTUP_TIERS, ServerStartupTier
+from ...parser.execution_limits import DEFAULT_TASK_TIMEOUT_SECONDS
 from ...utils.i18n import t
 from ...utils.logger import configure_global_log_level
 from ...utils.stdio import configure_standard_streams
+from ...utils.update_check import cli_update_check
 from ..errors import exit_with_message
+from ._base import RuntimeCommand
 
 
 def _require_gradio_dependencies() -> None:
@@ -68,6 +71,10 @@ def webui_cmd(
     ),
     output_dir: str = typer.Option("./output", "--output-dir", help=t("Directory for Web UI artifacts")),
     max_pages: int | None = typer.Option(None, "--max-pages", help=t("Maximum pages per PDF conversion; omitted: unlimited")),
+    task_timeout: int = typer.Option(
+        DEFAULT_TASK_TIMEOUT_SECONDS, "--task-timeout", min=1,
+        help=t("Maximum execution seconds per file (managed mode only; default: 3600)")
+    ),
     enable_example: bool = typer.Option(True, "--enable-example/--no-enable-example", help=t("Show local examples")),
     enable_api: bool = typer.Option(True, "--enable-api/--no-enable-api", help=t("Expose the Gradio event API")),
     tier: str = typer.Option(
@@ -75,8 +82,10 @@ def webui_cmd(
         "--tier",
         help=t("Managed API server tier ceiling: auto, flash, basic, standard, advanced; ignored with --api-url"),
     ),
-    api_server_concurrency: int = typer.Option(
-        1, "--api-server-concurrency", "--concurrency", help=t("Managed server job concurrency")
+    api_server_concurrency: int | None = typer.Option(
+        None, "--concurrency", "--api-server-concurrency", min=1,
+        help=t("WebUI conversion limit (MINERU_WEBUI_CONCURRENCY). Managed worker shares the limit (default: 1); "
+               "with --api-url the default is no local limit."),
     ),
     api_server_disable_image_analysis: bool = typer.Option(
         False,
@@ -94,7 +103,6 @@ def webui_cmd(
         _validate_server_port(server_port)
     if max_pages is not None:
         _validate_positive_option(max_pages, name="max_pages")
-    _validate_positive_option(api_server_concurrency, name="api_server_concurrency")
     normalized_tier = _validate_server_tier(tier)
 
     from ..gradio.app import launch_gradio
@@ -108,6 +116,7 @@ def webui_cmd(
             server_port=server_port,
             output_dir=output_dir,
             max_pages=max_pages,
+            task_timeout_seconds=task_timeout,
             enable_example=enable_example,
             enable_api=enable_api,
             tier=normalized_tier,
@@ -124,8 +133,9 @@ def main() -> None:
     configure_standard_streams()
     configure_global_log_level()
     app = typer.Typer(add_completion=False)
-    app.command(help=t("Start the Gradio document parsing web UI backed by the MinerU V1 API."))(webui_cmd)
-    app()
+    app.command(cls=RuntimeCommand, help=t("Start the Gradio document parsing web UI backed by the MinerU V1 API."))(webui_cmd)
+    with cli_update_check():
+        app()
 
 
 __all__ = ["webui_cmd", "main"]

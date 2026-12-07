@@ -70,9 +70,9 @@ mineru read doc:ab12cd3/tier:flash/page:all
 | `--format`, `-f` | `markdown` / `image` | `markdown` | 输出 content format |
 | `--json` | bool | false | 将整个 CLI 响应包装为 JSON |
 | `--limit` | int | `30000` | 文本输出软字符上限 |
-| `--after` | locator | 不传 | 使用范围读取返回的实际页码游标继续读取；要求 Markdown 页选择且 context=0 |
+| `--after` | locator | 不传 | 使用返回的内容游标续读；要求 Markdown 文档定位或页选择，且 context=0 |
 | `--context` | int | `0` | 按 locator 周围扩展上下文 |
-| `--output`, `-o` | path | 不传 | 将返回内容或 image asset 写入本地路径；image 只支持 `.png`、`.jpg`、`.jpeg`、`.webp` |
+| `--output`, `-o` | path | 不传 | 仅将 image asset 写入本地路径；Markdown 仅接受 `-` 表示 stdout；image 只支持 `.png`、`.jpg`、`.jpeg`、`.webp` |
 | `--no-marker` | bool | false | 关闭 continuation marker |
 
 语义区分：
@@ -103,7 +103,7 @@ Markdown 继续优先输出 table、chart 和 formula 的结构化内容。需�
 ![Table block]()
 ```
 
-非空 locator 表示该 block 当前可通过 `mineru read <locator> --format image` 读取；空 locator 表示没有可用图片。`--output` 只写 Markdown 文件，保留这些虚拟引用，不创建 `images/` 目录。
+非空 locator 表示该 block 当前可通过 `mineru read <locator> --format image` 读取；空 locator 表示没有可用图片。Markdown 阅读仅返回 stdout／JSON；保存当前片段请使用重定向或 SDK，不支持 `--output PATH`。返回的文本保留这些虚拟引用。
 
 ### `--context`
 
@@ -153,13 +153,15 @@ image 输出路径必须带上述后缀。无后缀、其它后缀以及 `--outp
 
 `--json` 时，CLI 输出 `DocContentResponse`。
 
-同时指定 `--output`（且不为 `-`）时，CLI 仍输出 `DocContentResponse`，但内容写入文件：`content` 字段为 `null`，并额外增加 `output` 字段（`{"status": "written", "path": "..."}`）指向已写入的文件；`--format image` 时写入的是 server 返回的 asset。
+仅 `--format image --output PATH --json` 会保存 server 返回的 asset，并返回 `content=null` 和额外的 `output` 字段（`{"status": "written", "path": "..."}`）。Markdown 携带实际输出路径时，在读取服务或创建目录之前返回 `invalid_request`（`param=output`）；`--output -` 与省略此参数等价。
 
 locator-first 读取时：
 
 - `request_scope.locator` 为规范化 locator。
 - `request_scope.context` 为实际生效的 context。
-- 单点读取的 `next_request` 使用 `locator`；范围内截断时同时返回 `locator` 和 `after`。
+- 页或文档读取在页内截断时，`next_request` 使用文档 `locator` 与 `after`；读完当前页后恢复下一页建议。
+- 单块读取保留块/字符定位的续读方式，不自动扩大到同页其他块。
+- 范围内截断时同时返回原范围 `locator` 和 `after`。
 - 多页选择只读取范围内的已缓存内容，读完后 `next_request=null`；不会创建新解析或继续推荐范围外页面。
 
 ## 8. Continuation
@@ -172,7 +174,20 @@ locator-first 读取时：
 <!-- Next: mineru read doc:ab12cd3/tier:basic/page:5 -->
 ```
 
-`--json` 时，通过 `next_request.locator` 表示下一次建议读取的位置。
+`--json` 时，`next_request` 表示下一次建议读取的请求；续读时应同时传递
+其中的 `locator` 和非空 `after`，而不是只使用 `locator`。
+
+页或文档读取因长度限制在页内停止时，续读使用文档定位符和已消费位置：
+
+```text
+<!-- Next: mineru read doc:ab12cd3/tier:flash --after doc:ab12cd3/tier:flash/page:1/block:2 -->
+```
+
+这会读取第 1 页第 2 块之后的剩余内容；若游标带有 `char`，从对应字符偏移
+继续。当前页读完后，仍按单点阅读规则建议下一页。页级 `after` 游标表示该页
+已经读完，从下一页开始。它不会重新解析文档，也不会扩大直接单块读取的范围。
+
+以上页或文档续读语义适用于 `context=0`。块或字符定位的 `context>0` 上下文窗口在截断续读时存在重复与遗漏，属于待单独修复的已知限制。
 
 范围读取的续读保留原选择，并以实际页码的块/字符游标推进。例如：
 
@@ -190,3 +205,9 @@ locator-first 读取时：
 2. 需要继续阅读时，切换到 `mineru read <locator>`。
 
 `parse` 适合“把文件纳入 MinerU 并读默认内容”。`read` 适合“基于已有定位继续读指定位置或导出 page/block 图像”。
+
+## 10. 阅读与保存
+
+`read` 返回受字符预算约束的阅读片段。保存当前片段可使用 `mineru read <locator> --no-marker > part.md`，或通过 SDK 保存返回文本。这里不会自动续读、追加或拼接。
+
+需要导出已解析的完整指定页范围时使用 `mineru parse <path> --pages <range> -o result.md`；该入口复用缓存并执行完整内容导出，不受阅读字符预算限制。图片读取与图片路径输出继续保留。

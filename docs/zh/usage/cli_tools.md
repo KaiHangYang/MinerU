@@ -2,6 +2,31 @@
 
 MinerU 提供两个主要命令树：`mineru` 是面向交互和 Agent 工作流的文档库客户端，`mineru-kit` 提供无状态解析、服务、模型、Router 和 WebUI 工具。
 
+## 稳定版更新提示
+
+交互式 CLI 业务命令会在后台检查新稳定版，发现更新后通过 stderr 输出 warning，遵守全局
+`log.level`。检查同时访问官方 PyPI 和清华镜像，官方成功时采用官方结果，官方不可用时采用镜像；
+镜像同步可能延迟。预发布、开发版及撤回版本不参与提示，新版不支持当前 Python 时会说明版本要求。
+
+成功结果缓存 24 小时，同一安装环境和目标版本每天最多提示一次。失败后按 1、2、4、6 小时退避，
+不会输出网络错误，也不会改变业务退出码。缓存位于 `$MINERU_HOME/cache/update-check.json`
+（默认 `~/.mineru/cache/update-check.json`）。缓存失效且联网失败时不提示更新。
+命令启动、执行和退出都不等待检查完成，因此首次运行短命令可能来不及完成检查或提示。
+
+在 `~/.mineru/config.yaml`（或 `MINERU_CONFIG` 指定的文件）中配置：
+
+```yaml
+update_check:
+  enabled: auto  # auto / true / false
+  source: auto   # auto / pypi / tuna
+```
+
+`auto` 仅在 stdin 和 stderr 均连接终端且不是 CI 时启用。设置
+`MINERU_UPDATE_CHECK_ENABLED=false` 完全关闭检查和提示，设置为 `true` 允许非交互脚本或 CI 使用；
+`MINERU_UPDATE_CHECK_SOURCE=pypi` 或 `tuna` 可限定来源。环境变量优先于 YAML。
+帮助、补全、版本查询、`--json`、Python SDK 和内部子进程始终跳过检查；
+长驻服务只在 CLI 启动时检查一次，不定时轮询。
+
 ## 文档库 CLI
 
 使用 `mineru --help` 查看全部文档库命令。最常见的解析方式是：
@@ -103,7 +128,9 @@ mineru-kit file-parse-server --api-url http://127.0.0.1:8000
 mineru-kit webui --server-name 127.0.0.1 --server-port 7860
 ```
 
-未传 `--api-url` 时，Gradio 会托管 loopback `mineru-kit api-server`；传入后只连接指定的 V1 服务。`mineru-webui` 保留为命令名兼容别名，接受相同的新版参数，不恢复旧 Gradio 参数或 HTTP 路由。
+未传 `--api-url` 时，Gradio 会托管 loopback Router，由 Router 管理唯一的 API worker；传入后只连接指定的 V1 服务。`mineru-webui` 接受相同参数。上传、原文定位和下载步骤见 [WebUI 操作指南](webui.md)。
+
+`--task-timeout` 设置托管 worker 的单文件执行期限，默认 `3600` 秒；例如 `mineru-webui --max-pages 20 --preload-models --task-timeout 600`。上传、排队和模型启动不计入。超时后旧请求明确失败，Router 重建 worker 后继续处理后续请求，不自动重跑问题文件。`MINERU_LOCAL_API_STARTUP_TIMEOUT_SECONDS` 单独控制启动等待。
 
 Gradio 只保留 `--tier auto|flash|basic|standard|advanced`，默认 `auto`，仅用于自托管 API Server 的上限。旧参数 `--api-server-tier` 已移除。界面与 Tasks 共享默认选档顺序 Standard → Basic → Flash → Advanced；仅开放 Advanced 时自动选择它。
 
@@ -116,7 +143,7 @@ mineru-kit vlm-server --engine auto --port 30000
 
 `mineru-router` 保留为 `mineru-kit router` 的命令名别名。Router 只暴露 V1 API，并且只接受文档中声明的 worker 参数。
 
-使用 `--admin-api-key` 或 `MINERU_ROUTER_ADMIN_API_KEY` 启用独立认证的 upstream 注册、查询和安全注销接口。动态清单仅当前进程有效；下层 Router 可作为 upstream 接入。[管理 API 与级联示例](./tasks.md#upstream)。
+使用 `--admin-api-key` 或 `MINERU_ROUTER_ADMIN_API_KEY` 启用独立认证的 upstream 注册、查询和安全注销接口。动态清单仅当前进程有效；下层 Router 可作为 upstream 接入。[Router 管理 API 与级联示例](../deployment/router.md#upstreams)。
 
 ## 环境变量
 

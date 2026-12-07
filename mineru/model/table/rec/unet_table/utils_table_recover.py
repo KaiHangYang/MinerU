@@ -4,6 +4,8 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
+from .....integrations.table_text import join_cell_lines
+
 
 def calculate_iou(box1: Union[np.ndarray, List], box2: Union[np.ndarray, List]) -> float:
     """
@@ -419,8 +421,51 @@ def _select_clear_best_cell(
     return None
 
 
-def match_ocr_cell(dt_rec_boxes: List[List[Union[Any, str]]], pred_bboxes: np.ndarray):
+def _select_atomic_cell(ocr_box: np.ndarray, pred_boxes: np.ndarray, coverage_scores: np.ndarray) -> int | None:
+    """按中心包含、覆盖率和最近距离，为图片或公式确定唯一的有效单元格。"""
+    valid_indices = np.flatnonzero(
+        np.isfinite(pred_boxes).all(axis=1) & (pred_boxes[:, 2] > pred_boxes[:, 0]) & (pred_boxes[:, 3] > pred_boxes[:, 1])
+    )
+    if not len(valid_indices):
+        return None
+
+    boxes = pred_boxes[valid_indices]
+    center = (ocr_box[:2] + ocr_box[2:]) / 2
+    # 两轴均采用左闭右开区间，公共边界稳定归到右侧或下侧单元格。
+    candidates = ((boxes[:, :2] <= center) & (center < boxes[:, 2:])).all(axis=1)
+    primary_scores = -coverage_scores[valid_indices]
+    if not candidates.any():
+        candidates = coverage_scores[valid_indices] > 0
+    if not candidates.any():
+        candidates = np.ones(len(boxes), dtype=bool)
+        distances = np.maximum(np.maximum(boxes[:, :2] - center, center - boxes[:, 2:]), 0)
+        primary_scores = np.sum(distances**2, axis=1)
+    center_distances = np.sum(((boxes[:, :2] + boxes[:, 2:]) / 2 - center) ** 2, axis=1)
+
+    def rank(position: int) -> tuple[float, float, float, float, float, float, int]:
+        """用中心距离、几何坐标和原始索引消除平局，避免归属依赖遍历顺序。"""
+        return (
+            float(primary_scores[position]),
+            float(center_distances[position]),
+            float(boxes[position, 0]),
+            float(boxes[position, 1]),
+            float(boxes[position, 2]),
+            float(boxes[position, 3]),
+            int(valid_indices[position]),
+        )
+
+    best_position = min(np.flatnonzero(candidates).tolist(), key=rank)
+    return int(valid_indices[best_position])
+
+
+def match_ocr_cell(
+    dt_rec_boxes: list[list[Any]],
+    pred_bboxes: np.ndarray,
+    *,
+    atomic_token_indices: frozenset[int] = frozenset(),
+) -> tuple[dict[int, list[list[Any]]], list[list[Any]]]:
     """
+    将 OCR 匹配到单元格；标记的图片和公式整体归属，其余文字保留跨格拆分。
     :param dt_rec_boxes: [[(4.2), text, score]]
     :param pred_bboxes: shap (4,2)
     :return:
@@ -494,6 +539,14 @@ def match_ocr_cell(dt_rec_boxes: List[List[Union[Any, str]]], pred_bboxes: np.nd
     matched = {}
     not_match_orc_boxes = []
     for i, gt_box in enumerate(dt_rec_boxes):
+        if i in atomic_token_indices:
+            cell_idx = _select_atomic_cell(ocr_boxes[i], pred_boxes, coverage[i])
+            if cell_idx is not None:
+                matched.setdefault(cell_idx, []).append(gt_box)
+            else:
+                not_match_orc_boxes.append(gt_box)
+            continue
+
         projection_indices = np.flatnonzero(projection_mask[i])
         if len(projection_indices) > 1:
             min_segment_width = _min_projection_segment_width(str(gt_box[1]), ocr_boxes[i])
@@ -542,11 +595,8 @@ def match_ocr_cell(dt_rec_boxes: List[List[Union[Any, str]]], pred_bboxes: np.nd
     return matched, not_match_orc_boxes
 
 
-def gather_ocr_list_by_row(ocr_list: List[Any], threhold: float = 0.2) -> List[Any]:
-    """
-    :param ocr_list: [[[xmin,ymin,xmax,ymax], text]]
-    :return:
-    """
+def gather_ocr_list_by_row(ocr_list: List[Any], threhold: float = 0.2, *, space_between_fragments: bool = False) -> List[Any]:
+    """按纵向重叠合并同行片段，有线表依据横向间距，无线表沿用单个词间空格。"""
     threshold = 10
     for i in range(len(ocr_list)):
         if not ocr_list[i]:
@@ -561,8 +611,11 @@ def gather_ocr_list_by_row(ocr_list: List[Any], threhold: float = 0.2) -> List[A
             next_box = next[0]
             c_idx = is_single_axis_contained(cur[0], next[0], axis="y", threhold=threhold)
             if c_idx:
-                dis = max(next_box[0] - cur_box[2], 0)
-                blank_str = int(dis / threshold) * " "
+                if space_between_fragments:
+                    blank_str = "" if cur[1][-1:].isspace() or next[1][:1].isspace() else " "
+                else:
+                    dis = max(next_box[0] - cur_box[2], 0)
+                    blank_str = int(dis / threshold) * " "
                 cur[1] = cur[1] + blank_str + next[1]
                 xmin = min(cur_box[0], next_box[0])
                 xmax = max(cur_box[2], next_box[2])
@@ -640,8 +693,8 @@ def _build_table_grid(logic_points: np.ndarray):
 
 
 def _cell_text(cell_text_map: Dict[int, List[str]], cell_idx: int) -> str:
-    """获取 cell 文本；没有 OCR 命中的结构 cell 返回空字符串。"""
-    return "".join(cell_text_map.get(cell_idx, []))
+    """读取已匹配的单元格文本，结构单元格没有 OCR 命中时返回空字符串。"""
+    return join_cell_lines(cell_text_map.get(cell_idx, ()))
 
 
 def _cell_has_visible_text(cell_text_map: Dict[int, List[str]], cell_idx: int) -> bool:

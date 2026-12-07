@@ -2,6 +2,32 @@
 
 MinerU exposes two primary command trees. `mineru` is the document-library client for interactive and agent workflows; `mineru-kit` contains stateless parsing, service, model, router, and WebUI tools.
 
+## Stable release notifications
+
+Interactive CLI commands check for new stable releases in the background and report updates through a warning on stderr,
+respecting `log.level`. Checks query both official PyPI and the Tsinghua mirror. A successful official response takes
+precedence; the mirror is used when PyPI is unavailable. Mirror synchronization may lag. Prereleases, development releases,
+and yanked files are excluded. If the latest release requires a different Python version, the warning explains that requirement.
+
+Successful results are cached for 24 hours, with at most one notification per installed environment and target version each day.
+Failed attempts back off for 1, 2, 4, then 6 hours without reporting network errors or changing the command's exit code.
+The cache is stored at `$MINERU_HOME/cache/update-check.json` (default: `~/.mineru/cache/update-check.json`).
+Expired results are not reported when a refresh fails. Startup, execution, and exit never wait for the check, so a short command
+may finish before its first check can complete or report an update.
+
+Configure `~/.mineru/config.yaml` (or the file selected by `MINERU_CONFIG`):
+
+```yaml
+update_check:
+  enabled: auto  # auto / true / false
+  source: auto   # auto / pypi / tuna
+```
+
+`auto` checks only when stdin and stderr are terminals and CI is not detected. Set `MINERU_UPDATE_CHECK_ENABLED=false`
+to disable both checks and notifications, or `true` to enable checks in scripts and CI. Set `MINERU_UPDATE_CHECK_SOURCE`
+to `pypi` or `tuna` to select one source. Environment variables override YAML. Help, completion, version queries, `--json`,
+Python SDK calls, and internal child processes always skip checks. Long-running services check once at CLI startup, without periodic polling.
+
 ## Document-library CLI
 
 Use `mineru --help` to list all document-library commands. The most common parsing flow is:
@@ -105,7 +131,9 @@ The wrapper defaults to port 8003, accepts multipart, and calls upstream Tasks; 
 mineru-kit webui --server-name 127.0.0.1 --server-port 7860
 ```
 
-Without `--api-url`, Gradio manages a loopback `mineru-kit api-server`. With `--api-url`, it connects only to that V1 service. `mineru-webui` is retained as a command-name alias and accepts the same modern options; it does not restore legacy Gradio options or HTTP routes.
+Without `--api-url`, Gradio manages a loopback Router with one API worker. With `--api-url`, it connects only to that V1 service. `mineru-webui` accepts the same options. For uploading, source tracing, and downloads, see the [WebUI guide](webui.md).
+
+`--task-timeout` limits execution time per file in managed mode (default: `3600` seconds). For example: `mineru-webui --max-pages 20 --preload-models --task-timeout 600`. Uploads, queue time and model startup are excluded. On timeout, affected requests fail and Router replaces the worker before accepting more work; the failed document is not retried automatically. `MINERU_LOCAL_API_STARTUP_TIMEOUT_SECONDS` controls startup waiting separately.
 
 Gradio accepts only `--tier auto|flash|basic|standard|advanced`, defaulting to `auto`, for the managed API Server ceiling. The old `--api-server-tier` option has been removed. The UI and Tasks share the Standard → Basic → Flash → Advanced default order; Advanced is automatic only when it is the sole available tier.
 
@@ -118,7 +146,7 @@ mineru-kit vlm-server --engine auto --port 30000
 
 `mineru-router` remains a command-name alias for `mineru-kit router`. Router exposes only the V1 API and accepts only its documented worker options.
 
-Set `--admin-api-key` or `MINERU_ROUTER_ADMIN_API_KEY` to enable independently authenticated upstream registration, listing, and safe deregistration. Dynamic membership lasts only for the current process; another Router can be registered as an upstream. See [management APIs and cascading](./tasks.md#dynamic-router-upstreams-and-cascading).
+Set `--admin-api-key` or `MINERU_ROUTER_ADMIN_API_KEY` to enable independently authenticated upstream registration, listing, and safe deregistration. Dynamic membership lasts only for the current process; another Router can be registered as an upstream. See [Router management APIs and cascading](../deployment/router.md#upstreams).
 
 ## Environment variables
 

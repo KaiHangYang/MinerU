@@ -2,6 +2,120 @@
 
 This document records the release history of MinerU, including major capability changes, compatibility updates, and notable fixes.
 
+## 4.3.0
+
+- **Improve Flash native PDF parsing**: Automatically fall back to a layout model based on per-page pseudo-confidence. About 7% of pages in the sample set use the layout model, significantly improving accuracy on difficult pages with little additional overhead.
+- **Adaptive rendering for small PDF pages**: Automatically increase rendering resolution based on page dimensions to improve recognition of small-format documents.
+- **Improve table parsing**: Refine table structure and cell text recovery, automatically join text across line breaks, and preserve native bold and italic styles.
+- **Improve WebUI**: Add bidirectional scroll synchronization between source documents and parsed results, with conversion concurrency configurable at startup.
+- **Add CLI update notifications**: Check for new stable releases in the background without blocking command execution. Notifications can be disabled.
+
+**Dependency update**: Raise the minimum DocVortex version to `0.7.2`.
+
+## 4.2.3
+
+- **Add per-file execution timeouts and managed recovery**. WebUI, Router, and API Server support `--task-timeout`, defaulting to `3600` seconds from acquiring an execution slot through parsing and server-side artifact packaging. Timed-out tasks return `task_timeout`. A standalone API stops accepting new work and relies on its deployment host to recreate the service. Router supervises local workers from the parent process, reclaims timed-out workers and model subprocesses, and restarts the service even when execution threads, the event loop, or cancellation cleanup stall.
+- **Improve WebUI recovery and process cleanup**. Local WebUI uses Router to manage a single worker, displays recovery status, and resumes queued requests awaiting submission once the service is ready. Other unfinished requests on the replaced worker return `worker_restarted`, and affected files can be retried manually. Improve Windows process-tree, temporary-directory, and control-channel cleanup, surface model preload failures, and stop automatic recovery after three consecutive startup failures.
+- **Keep image payloads out of Doclib full-text indexes**. Build search text from body content, formulas, and figure or table descriptions before applying the character budget, preventing embedded image base64 data from crowding out searchable text. Rebuild existing indexes from cached parse results during upgrade while preserving cross-page continuations. Documents with incomplete caches record a migration reason and can resume migration after restoring or reparsing the cache and restarting Doclib.
+- **Check vLLM and Transformers compatibility before startup**. Detect the incompatible combination of `vllm<0.29.0` and `transformers>=5.23.0` before engine initialization, with actionable guidance to upgrade vLLM or select a compatible Transformers range.
+- **Update DocVortex**. Raise the minimum version to `0.6.24` for native document parsing and shared rendering improvements.
+
+**Configuration note**. Router now defaults `--worker-tier` to `auto`, allowing each worker to select its tier ceiling from its device environment. Specify `flash`, `basic`, `standard`, or `advanced` for a fixed ceiling. `--task-timeout` requires a positive integer. Uploads, queueing, client downloads, and model startup preloading use their own waiting and lifecycle settings.
+
+## 4.2.2
+
+- **Improve local VLM failure propagation and lifecycle management**. Consume shared health and failure contracts for LMDeploy, vLLM, llama.cpp, and MLX. Confirmed engine failure invalidates cached instances and notifies their hosts, preventing a global outage from silently becoming a local recognition fallback. Ordinary per-crop failures retain the existing fallback behavior.
+- **Strengthen parse-server health checks and task cleanup**. Periodically probe initialized runtimes that support health checks. Temporary unavailability rejects new inference until health recovers. Confirmed engine death produces explicit health and capability errors and cleans up running and queued tasks through the existing lifecycle boundaries; recovery remains the host's responsibility. Improve the ordering of active probes, cancellation, and resource release during shutdown.
+- **Correct batch input validation and error handling**. Validate file content signatures and containers so Office lock files do not stop subsequent documents, while valid documents beginning with `~$` remain supported. Report known corrupt, encrypted, resource-limited, missing, or inaccessible inputs as individual failures and continue. Engine, service, and output failures stop the batch. Summaries distinguish succeeded, skipped, failed, and unprocessed inputs; partial failure returns a nonzero exit code.
+- **Correct batch output-path handling**. Directory and multiple-file inputs always produce directory output, even when only one document remains. Accept existing and new dotted directory names such as `results.v1` and `results.md`, and reject existing regular files as batch destinations. Explicit single-file output continues to support overwriting its destination.
+- **Clarify reading and exporting**. Markdown from `mineru read` remains a progressive stdout or JSON read with continuation hints; `--output PATH` is reserved for images. Save the current text fragment through redirection or the SDK, and use `mineru parse ... -o ...` to export a complete page range without the reading budget.
+- **Improve service startup and shutdown**. Print directly accessible API documentation URLs after successful binding, avoid interrupt tracebacks on normal Ctrl+C shutdown, and remove unimplemented webhook capability declarations and documentation.
+- **Update runtime dependencies**. Require `mineru-llama-cpp 0.2.1` and `mineru-vl-utils 2.0.9` or newer compatible versions for the shared lifecycle contracts.
+
+**Compatibility note**. Replace `mineru read <locator> -o part.md` with stdout redirection or SDK saving. For complete exports, use `mineru parse <path> --pages <range> -o result.md`. Batch callers should interpret the result summary and exit code to distinguish full success, partial failure, and an aborted batch.
+
+## 4.2.1
+
+- **Complete Doclib continuation after truncation**. Markdown document and single-page reads with `context=0` use both `next_request.locator` and `next_request.after` to resume the unfinished page after reaching the output limit, then suggest the next page. CLI continuation markers and SDK documentation follow the same contract.
+- **Bound managed parse-server recovery**. Stop automatic retries after repeated startup or restart failures and clean up remaining processes. Setting the managed mode or tier again, or restarting the document library server, allows recovery to resume. Improve process and control-channel cleanup during mode changes, tier changes, and shutdown.
+- **Correct Windows managed-port probing**. Match the server's actual binding behavior and skip occupied or system-reserved ports when strict-port mode is disabled, reducing startup failures after a successful port probe.
+- **Graceful document library shutdown**. Use a host shutdown callback to run lifecycle cleanup, including background tasks, managed parsing processes, and database resources on Windows.
+- **Restore Windows GPU memory information**. Improve PCI-address matching between DXGI and the hardware inventory, and retain consistent memory and device properties when same-model entries have ambiguous identities.
+- **Preserve native PDF body text**. Accept normal text directions close to 360° due to floating-point error, preventing horizontal text from being filtered during native text restoration.
+
+**Integration note**. Embedded Doclib hosts must provide a `shutdown` callback to support the shutdown endpoint. A missing callback returns `service_unavailable`. The standard `mineru server` entry point already provides the callback.
+
+## 4.2.0
+
+MinerU 4.2.0 upgrades WebUI interaction and source tracing, improves parsing of complex PDFs, formulas, and tables, and strengthens device selection, model caching, service management, and input security. These are cumulative changes since 4.1.0, including improvements released in 4.1.x.
+
+### WebUI interaction and source tracing
+
+- **Bidirectional source navigation:** Click a region in a PDF or image to locate and highlight its parsed content, or click a parsed paragraph, heading, formula, or figure to return to its source. Content merged across pages supports switching source pages.
+- **Improved layout visualization:** Merged paragraphs, lists, and tables can reference multiple source regions, with connecting lines to help inspect reading order, content ownership, and cross-page merges.
+- **Result outline navigation:** A collapsible heading outline provides quick access to document sections.
+- **Redesigned uploads and controls:** File selection, drag and drop, paste, file types, upload progress, and cancellation share one upload area. Compact tier and page-range controls improve selection and dragging, while showing the parsing service's CPU/GPU state.
+- **Faster PDF previews and exports:** Preview local PDFs directly in the browser while uploading, preserve the mounted viewer and zoom after parsing, and overlay layout annotations. Reuse prepared inputs, semantic results, and assets to avoid repeated PDF and preview generation.
+
+### PDF, formula, and table parsing
+
+- **Improved inline formulas:** Standard/Advanced use VLM recognition for inline formula regions outside tables in the native PDF text path, retaining local formula recognition when the result is empty or invalid.
+- **Footnote formulas and page-edge regions:** Preserve formula identity and reduce incorrect ownership between formulas, numbers, and body text.
+- **Nested and overlapping regions:** Reduce duplicate text and excessive merging, correct annotations inside figures, and improve the reading order of merged images.
+- **Consistent layout detection:** Restore per-class output thresholds in both ONNX and Torch.
+- **Native text recovery:** Improve character recovery with empty ToUnicode maps and remove residual Unicode private-use characters after post-OCR processing and fallback restoration.
+- **Sheared body text:** Preserve normal body text when every character in a line has a shear transformation.
+- **Rotated tables:** Account for page rotation when interpreting native text orientation.
+- **Atomic table content:** Keep images and formulas intact during table reconstruction rather than splitting them across cells.
+- **Cross-page tables:** Preserve text boundaries between joined cells and improve blank continuations, sparse blank rows, and shared row spans.
+
+### Native document parsing
+
+- **Tagged PDF semantics:** Flash native PDF text parsing can use Tagged PDF/PDF/UA structure and reading order, with geometric rules handling uncovered or untrusted content.
+- **Paragraph continuation:** Use indentation, sentence endings, and other page evidence to improve uppercase-leading continuations and paragraph merging across pages and columns.
+- **Native tables:** Correct row segmentation affected by unusual glyph bounds and row-span ownership in some numeric tables.
+- **Font weight:** Improve embedded-font weight interpretation to reduce normal body text incorrectly marked as bold.
+- **Office images:** Use placeholders for some images exceeding processing limits so that one image does not fail the whole document.
+
+### Device selection, tier recommendations, and diagnostics
+
+- **Shared process device selection:** Model loading, automatic tier recommendations, and llama.cpp automatic mode reuse the selected runtime device, reducing duplicate probes and differences between entry points.
+- **Multiple GPUs:** Match Windows GPU and memory information by physical PCI address.
+- **Automatic tiers:** Recommend tiers from the actual small-model device. GPUs can enable all tiers; CPUs enable Basic from 4 available logical cores and Standard from 12.
+- **ONNX discrete-GPU selection:** Windows/Linux automatic mode checks total dedicated memory. Direct GPU selection requires a capacity that rounds to at least 6 GiB; insufficient or unconfirmed capacity uses the CPU.
+- **Runtime state:** Service health can report initialized CPU/GPU state without triggering device selection.
+- **Faster diagnostics and CLI startup:** Run isolated runtime probes concurrently, stream reports by section, standardize capacity and device summaries, and retain full diagnostics and candidate reasons in JSON. Help and version commands load their entry points on demand.
+- **Cleaner shutdown:** Improve VLM shutdown and resource release.
+
+### Router and APIs
+
+- **Dynamic upstream management:** Query, register, and remove remote parsing nodes without restarting the Router.
+- **Graceful removal:** Stop assigning new work, then wait for existing tasks, transfers, and result references to finish.
+- **Router cascading:** Connect a downstream Router as an upstream using the existing V1 protocol and result leases.
+- **Separate administration credentials:** Authenticate dynamic node management independently from parsing requests.
+- **Paths and filenames:** Correct CLI detection of relative and hidden-file paths, and consistently reject path-like filenames and control characters in Tasks, Router, and synchronous uploads.
+
+### Model downloads and cache validation
+
+- **File manifests:** Record expected files and sizes for repository, directory, and single-file resources; detect missing or truncated files, broken links, and invalid manifests before reuse.
+- **Offline reuse and incremental repair:** Validate normal caches without network access or hashing large weights. Repair missing or incorrectly sized files while reusing valid files.
+- **Legacy completion markers:** Continue offline reuse after required-file and shard checks. When online, verify remote metadata for the recorded revision and upgrade manifests without updating model weights.
+
+### Local authentication and input security
+
+- **Persistent Doclib bearer tokens:** SDK default local discovery reads credentials automatically; direct HTTP calls require a valid token.
+- **Credential protection:** Set and verify POSIX private permissions and macOS/Windows ACLs.
+- **URL SSRF protection:** Validate all resolved addresses and connect to a validated public IP, rejecting private, loopback, link-local, cloud metadata, and other special addresses.
+- **Direct URL downloads:** Do not follow redirects or use HTTP/HTTPS/ALL proxy environment settings.
+- **Document resource limits:** Stop decompression or structural expansion beyond configured budgets, including OOXML archives and XLSX merged ranges. Return a clear `resource_limit` error and preserve per-file Tasks failures.
+
+### Upgrade notes
+
+- Direct Doclib HTTP clients must provide a bearer token. Default SDK discovery reads it automatically; explicit service addresses or socket paths require an explicit token.
+- Deployments using private URLs, redirects, or environment proxies for input downloads must adjust their input workflow. Upload private documents through the client.
+- Restart the relevant process after changing device configuration. Runtime device selection stays stable within a process; the new ONNX memory threshold applies only to automatic mode.
+- Minimum dependencies are **DocVortex 0.6.21** and **ModelScope 1.39.1**.
+
 ## 4.1.7
 
 - **Local document library authentication:** Doclib requires a persistent bearer token. The SDK reads local credentials automatically, while direct HTTP integrations must send the token. Credential files use private POSIX permissions or native macOS/Windows ACL protection.

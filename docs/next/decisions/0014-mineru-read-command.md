@@ -1,5 +1,7 @@
 # ADR-0014: MinerU Read Command
 
+> 2026-11-13 更新：Markdown 的 `read --output PATH` 已移除，文本保存由 stdout 重定向或 SDK 完成；`--output -` 和图片输出保留。`parse -o` 继续完整导出指定范围。以下文本落盘描述仅保留为历史决策，现行行为见 [read 规范](../cli/mineru-read.md)。
+
 > 历史决策记录：保留当时的背景、状态和设计。当前接口与实现归属以 [开发入口](../README.md) 和现行规范为准；文中的历史模块路径不保证仍存在。
 
 状态: Accepted
@@ -175,6 +177,10 @@ class DocContentResponse(DoclibModel):
 - 单点 read 的 `next_request` 只写 `locator`；范围内截断时保留范围 `locator` 并携带绝对块/字符 `after`，可通过 `mineru read <locator> --after <cursor>` 继续读取。
 - 范围 read 读完后 `next_request=null`，续读不会进入未选择的页面；已有单点 read 的续读行为保持不变。
 - image 输出时 `content=""`，asset 信息写入 `asset`，不把图片路径塞进 `content`。
+
+> 2026-11-11 续读修正。本节单点读取的续读字段约定已调整，`context=0` 的文档或单点页定位在页内截断时，
+> `next_request` 同时携带文档 `locator` 和已消费位置 `after`，当前页完成后继续建议下一页。
+> 现行行为及客户端示例见 [CLI 续读说明](../cli/mineru-read.md#8-continuation) 和 [Doclib SDK](../sdk/doclib-client.md#parse-doc)。
 
 parse read 返回示例:
 

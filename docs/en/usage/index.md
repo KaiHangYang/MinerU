@@ -1,27 +1,41 @@
 # Usage Guide
 
-This section provides comprehensive usage instructions for the project. We will help you progressively master the project's usage from basic to advanced through the following sections:
+## Choose a workflow {#table-of-contents}
 
-## Table of Contents
+<div class="grid cards" markdown>
 
-- [Tiers and runtimes](tiers.md)
-- [Python SDK](sdk_api.md)
-- [V1 HTTP API](http_api.md)
-- [Tasks API](tasks.md)
-- [Synchronous file-parse API](file_parse.md)
-- [4.0.x → 4.1 migration](../reference/migration_4_1.md)
-- [3.x → 4.0 migration](../reference/migration_4.md)
-- [Legacy platforms (MinerU <4)](compatibility.md)
+-   :material-console:{ .lg .middle } **Convert a file or folder**
 
-- [Quick Usage](./quick_usage.md) - Quick setup and basic usage
-- [Model Source Configuration](./model_source.md) - Detailed configuration instructions for model sources
-- [Command Line Tools](./cli_tools.md) - Detailed parameter descriptions for command line tools
-- [Advanced Optimization Parameters](./advanced_cli_parameters.md) - Advanced parameter descriptions for command line tool adaptation
+    Use `mineru-kit parse` for Markdown, Middle JSON, or a ZIP. It processes all PDF pages by default and writes to the path supplied with `-o`.
 
-## Getting Started
+    :octicons-arrow-right-24: [First conversion](../quick_start/index.md)
 
-`mineru` is the document-library CLI for interactive and agent workflows. Use `mineru-kit` for stateless batch parsing, the V1 API server, Gradio, model management, and multi-service routing.
+-   :material-file-eye-outline:{ .lg .middle } **Review a file in the browser**
 
-We recommend reading the documentation in the order listed above, which will help you better understand and use the project features.
+    Select a file and page range, then click the source or result to see its counterpart.
 
-If you encounter issues during usage, please check the [FAQ](../faq/index.md)
+    :octicons-arrow-right-24: [WebUI guide](webui.md)
+
+-   :material-bookshelf:{ .lg .middle } **Keep and search parsed results**
+
+    Add a file with `mineru parse`, then use `mineru search` and `mineru read` to access cached passages.
+
+    :octicons-arrow-right-24: [Document library and agents](quick_usage.md)
+
+-   :material-code-braces:{ .lg .middle } **Parse from an application**
+
+    Call a local or remote parser from Python. Over HTTP, submit an asynchronous batch or wait for a single attachment.
+
+    :octicons-arrow-right-24: [Python SDK](sdk_api.md) · [Tasks](tasks.md) · [Synchronous API](file_parse.md)
+
+-   :material-connection:{ .lg .middle } **Connect an existing workflow**
+
+    Get the n8n download template or check which releases the historical tutorials cover.
+
+    :octicons-arrow-right-24: [Third-party integrations](integrations.md)
+
+</div>
+
+## Options and troubleshooting {#getting-started}
+
+Look up export and wait options in the [CLI guide](cli_tools.md) and available files in [output formats](../reference/output_files.md). For models, API servers, and multi-GPU workers, start with [deployment](../deployment/index.md). [FAQ](../faq/index.md)

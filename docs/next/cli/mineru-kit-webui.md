@@ -1,6 +1,6 @@
 # mineru-kit webui
 
-页码规范与历史结果兼容说明见 [PDF 页码范围规范](../page-ranges.md)。
+上传、选页、双向定位和下载见 [WebUI 操作指南](https://opendatalab.github.io/MinerU/zh/usage/webui/)。接口的页码语法与历史结果兼容见 [PDF 页码范围规范](../page-ranges.md)。
 
 状态: Implemented
 
@@ -10,7 +10,9 @@ Gradio 界面要求 `gradio>=6.21,<7`，使用 6.21 修复后的纯前端事件�
 PDF 预览使用独立 iframe 和随 MinerU 分发的 PDF.js 6.3.289，支持连续阅读、翻页、页码跳转、缩放和适应宽度。
 核心模块、worker、CMap、标准字体及解码资源均从当前 Gradio 站点加载，预览无需外部 CDN 或 npm。
 
-上传时显示原始 PDF；解析完成后显示布局 PDF，布局文件不可用时显示裁页后的原始 PDF。
+本地 PDF 选择后使用浏览器文件立即预览完整文档，与上传并行，不从服务端回下载 PDF。
+图片上传完成后立即在服务端准备单页 PDF，预览和解析共用该文件，不显示独立图片预览。
+两类输入在解析完成后都保留原有查看器，只更新布局区域并跳到本次解析范围的第一页，保留缩放。
 每次切换文档回到第一页并适应宽度；浏览页码不改变解析页范围，翻页和缩放不调用 Python 解析接口。
 需要密码或损坏的 PDF 会显示预览错误。文字搜索、编辑、打印和缩略图不在当前预览功能范围内。
 静态资源和文件沿用 Gradio 的认证与文件路由，支持反向代理子路径；自定义挂载仍需传入自己的结果目录 `allowed_paths`。
@@ -25,6 +27,16 @@ UI 也可安装在独立环境，通过 `--api-url` 连接推理服务。
 
 `mineru-kit webui` 提供一个基于 MinerU V1 API 的文档解析界面。它不直接调用旧 `/file_parse` 或 `/tasks` 接口，也不使用 `doclib` 缓存。
 
+## 双向溯源
+
+解析完成后，点击左侧区域可以定位并高亮右侧正文，点击右侧段落、标题、公式、图表主体或有独立坐标的子块可以返回原文区域。
+“显示区域框”默认开启。关闭后，区域在悬停或选中时显示。选中文字、点击正文链接及操作折叠控件分别执行对应的正文操作。
+
+跨页合并的段落、列表和表格会记录多个原文区域。点击右侧内容先定位首个来源，选中内容旁的“来源页”按钮可以切换关联原文页。
+来源页和左侧查看器的页码输入均使用原文页号，部分页解析不改变完整预览 PDF 的页序。键盘 Tab、Enter 和空格可用于激活区域。
+
+溯源映射由 DocVortex HTML renderer 提供，WebUI 通过浏览器消息完成定位。文件切换、清除及重新转换会重置来源与选中状态。
+
 ## 启动
 
 安装 Gradio 基础依赖：
@@ -33,7 +45,7 @@ UI 也可安装在独立环境，通过 `--api-url` 连接推理服务。
 pip install mineru
 ```
 
-自动启动本地 V1 API server：
+自动启动本地 Router 和唯一的 V1 API worker：
 
 ```bash
 mineru-kit webui
@@ -51,7 +63,7 @@ mineru-kit webui \
   --api-key "$MINERU_API_KEY"
 ```
 
-未指定 `--api-url` 时，Gradio 会启动一个 loopback `mineru-kit api-server`。本地 server 默认使用 `--tier auto`，由 API Server 按硬件和有效后端推荐 PDF/图片上限；可用 `--tier flash|basic|standard|advanced` 显式指定上限。原生文档始终支持并固定 flash。所有文件通过 Tasks 提交 hash 清单，缓存未命中时上传，同机也不使用路径免上传。
+未指定 `--api-url` 时，Gradio 会托管一个 loopback Router，由 Router 监督唯一的 API worker。worker 继承设备可见性，默认 `--tier auto`，由 API Server 按硬件和有效后端推荐 PDF/图片上限；可显式指定上限。原生文档始终支持并固定 flash。所有文件通过 Tasks 提交 hash 清单，缓存未命中时上传。
 
 未指定 `--server-port` 时，界面由 Gradio 从 `7860` 开始寻找空闲端口；可通过 `GRADIO_SERVER_PORT` 设置起始端口、`GRADIO_NUM_PORTS` 设置尝试数量（默认 `100`）。显式指定 `--server-port 7861` 时只尝试该端口，覆盖环境变量；该端口已被占用则启动失败。界面最终访问地址以启动输出为准，与内部 API server 的端口不同。
 
@@ -64,8 +76,9 @@ mineru-kit webui \
 | `--server-name` / `--server-port` | Gradio UI 的监听地址和端口；省略端口时自动寻找空闲端口。 |
 | `--output-dir` | 本地 UI 产物根目录，默认 `./output`。 |
 | `--max-pages` | 单次 PDF 解析的最多页数，必须为正整数；省略则不限制。不限制非 PDF。 |
+| `--task-timeout` | 托管 worker 的单文件执行期限，单位秒，默认 `3600`，必须为正整数；外部 `--api-url` 模式由远端配置期限。 |
 | `--tier` | 自托管 API Server 的上限：`auto`（默认）、`flash`、`basic`、`standard`、`advanced`；指定 `--api-url` 时忽略。 |
-| `--api-server-concurrency` | 自动启动 server 的最大并发任务数。 |
+| `--concurrency`、`--api-server-concurrency` | 网页与 Gradio API 共用的转换并发数，必须为正整数。托管 worker 使用相同的值，默认 1。指定 `--api-url` 时默认由服务端排队，显式值只限制这份 WebUI。命令行优先于环境变量 `MINERU_WEBUI_CONCURRENCY`。 |
 | `--api-server-preload-models` | 在自动启动阶段预加载模型。 |
 | `--api-server-disable-image-analysis` | 自动启动 server 时关闭图片分析。 |
 | `--enable-example` | 显示当前工作目录 `examples/` 中的示例文件。 |
@@ -74,6 +87,20 @@ mineru-kit webui \
 Gradio 只保留 `--tier`，不接受旧名 `--api-server-tier`。Gradio 不接受 `--api-server-no-flash`、`--no-flash`、`--api-server-no-advanced`、`--no-advanced`；传入会报错。独立 API 与 WebUI 的单值托管配置统一表示能力上限，并包含自身和全部较低档位。
 
 指定外部 `--api-url` 时，Gradio 校验 `/v1/health` 和 `/v1/tiers` 后直接使用该服务。公开 tiers 只约束 PDF/图片；原生文档同样上传给远端，不因列表中缺少 flash 而启动本地补充服务或增加 PDF 档位。认证只用于所连接服务，连接或解析失败保持原错误。
+
+## 执行超时与恢复
+
+```bash
+mineru-webui --max-pages 20 --preload-models --task-timeout 600
+```
+
+执行期限从取得解析名额开始，到解析和服务端产物写出完成；上传、排队、客户端下载及启动预加载不计入。取消后的实际清理仍受监督。
+超时请求返回 `task_timeout`，同一旧 worker 上其他未完成请求返回 `worker_restarted`。Router 回收旧进程及模型子进程后重新加载，期间界面显示“解析服务恢复中”。问题文件不自动重试；本地尚未提交的排队请求在恢复后继续。
+
+连续三次启动恢复失败后停止自动重试，并显示恢复失败。已物化到 WebUI 的产物保留；尚未取得的旧 worker 产物不保证可用。
+`MINERU_LOCAL_API_STARTUP_TIMEOUT_SECONDS` 继续单独控制模型启动等待，默认 `300` 秒，ModelScope 可保留 `1800` 秒；它不受 `--task-timeout 600` 缩短。
+
+SDK 的 `MinerUApiParser(poll_timeout_seconds=3600)` 控制客户端等待预算；显式 `None` 等待服务端终态。托管 WebUI 使用后者并由 Router 监督执行，外部 API 模式保留一小时客户端等待预算。
 
 ## 解析流程
 
@@ -129,7 +156,7 @@ Gradio 转换事件在原有输出末尾追加 Structured Content JSON 文本，
 
 每次选择格式后，按钮会显示“准备中”，文件就绪后自动开始下载，无需再次点击。再次下载时，HTML 根据当前访问地址重新生成，其他格式复用已有文件；生成失败时显示错误并允许重试。清除、更换文件或重新解析会使旧下载请求失效。
 
-每次解析的文件保存在独立的 `output-dir/gradio/<run-id>/` 目录，包含源文件、Middle JSON、基础文本产物以及可选的 `origin.pdf`、`layout.pdf` 和图片资源。路径只向 Gradio 暴露在配置的 output root 内。
+每次上传的稳定输入保存在 `output-dir/gradio/sources/<source-id>/`，图片只在此转换一次 PDF。每次解析的 Middle JSON、基础文本产物和图片资源保存在独立的 `output-dir/gradio/<run-id>/`。PDF 输入不生成 `origin.pdf`，结果持久化也不重新生成预览文件。清除或关闭会话会释放无使用者且无成功结果引用的准备文件；成功结果引用的输入沿用输出目录的保留周期。所有路径都限定在各自的源目录或结果目录中。
 
 ## 界面语言
 
@@ -143,9 +170,9 @@ Office 类文件（DOC/DOCX、PPT/PPTX、XLS/XLSX、RTF、ODT/ODS/ODP）上传�
 
 Office 转换开始、失败及成功后都保留已挂载的源预览。“忽略”仅隐藏当前提示卡，“不再提示”保存浏览器偏好；转换完成不会重新加载预览框或恢复已忽略的提示。更换文件更新源预览，清除恢复空预览。
 
-转换开始、排队、解析和整理输出期间保留当前预览及浏览位置；PDF 和图片成功生成结果后刷新预览。转换失败也保留当前预览；点击清除会恢复空预览，更换文件会显示新文件的源预览或对应格式提示。
+转换开始、排队、解析和整理输出期间保留当前预览及浏览位置；PDF 和图片成功生成结果后只添加浮层，并跳到解析首个原始页面。转换失败也保留当前预览；点击清除会恢复空预览，更换文件会显示新文件的源预览或对应格式提示。
 
-PDF 和图片会生成与解析范围一致的 `origin.pdf`；布局预览使用 schema 2.0 顶层 block/bbox 生成语义 overlay。无法生成 overlay 时仍保留 origin PDF 预览。
+PDF.js 始终展示完整输入 PDF，图片使用上传阶段准备的 PDF。浏览器根据原始页索引绘制标框、标签和双向溯源浮层。WebUI 不因 bbox 重新打开 PDF 补裁素材；解析端负责生成所需图片，打包和恢复边界检查引用完整性。合法的无截图块不要求补图。结果导出只使用已保存语义树与素材，不依赖源文件。
 
 `mineru-webui` 提供为 `mineru-kit webui` 的独立命令名，参数与行为完全相同；旧 HTTP 协议和旧 Gradio 专属参数不再提供。
 
@@ -154,11 +181,11 @@ Gradio 使用 Tasks 能力发现和逐文件 `upload` 描述，固定使用 PUT 
 ## 嵌入宿主的文档操作
 
 `mineru.kit.gradio` 公开导出 `GradioDocumentIO` 协议。调用 `build_gradio_app()` 时可通过关键字参数
-`document_io` 注入宿主实现，统一接管 `pdf_page_metadata()`、`effective_page_range()` 和
-`persist_parse_result()`。不传时沿用进程内的页数读取、选页校验和产物保存。
+`document_io` 注入宿主实现，统一接管 `prepare_source()`、`pdf_page_metadata()`、`effective_page_range()` 和
+`persist_parse_result()`。`prepare_source(path, *, source_id, output_root)` 返回公开的 `PreparedSource` 路径记录，图片转换和 PDFium 生命周期由此边界隔离。默认实现使用进程内工作线程；上传准备独立于模型解析槽，同一选择的并发准备会合并。
 
 界面页数回调与转换服务共享同一实例，各应用之间互不影响。选页与持久化仍在工作线程中执行，
 取消必须等待同步工作结束后再释放转换槽。实现的构造过程应只定义行为，不启动进程、打开 PDF 或加载模型。
 
-HF Demo 使用该接口将三类操作委托 CPU sidecar，生产与预检共用界面构建入口，不再替换 Gradio 模块函数。
+HF Demo 使用该接口将输入准备、页数、选页与持久化委托 CPU sidecar，生产与预检共用界面构建入口，不再替换 Gradio 模块函数。
 HF 适配代码要求支持此协议与 `document_io` 参数的 MinerU；跨越该接口升级边界时，应成对更新或回滚宿主与 MinerU。
