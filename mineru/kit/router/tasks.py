@@ -33,7 +33,7 @@ from ...tasks.contracts import (
 from ...tasks.errors import ApiServerError, raise_api_error
 from ...tasks.execution import TaskExecution, TaskInputMetadata, TaskUpload
 from ...tasks.service import TERMINAL_TASK_STATUSES, file_chunks, resolve_task_tier
-from ...utils.async_utils import drain_future
+from ...utils.async_utils import drain_future, run_sync
 from .proxy import (
     RouterProxyError,
     request_upstream,
@@ -140,6 +140,23 @@ async def read_task_execution(
     headers: Mapping[str, str] | None = None,
 ) -> TaskExecution:
     """只在 HTTP 边界拆出 worker 的唯一文件，内部传递有类型的执行快照。"""
+    if registry.archive_root is not None:
+        async with route.state.archive_lock:
+            if route.state.detached:
+                return route.state.execution
+            return await _read_task_execution(route, pool, registry, request=request, headers=headers)
+    return await _read_task_execution(route, pool, registry, request=request, headers=headers)
+
+
+async def _read_task_execution(
+    route: ExecutionRoute,
+    pool: WorkerPool,
+    registry: ResourceRegistry,
+    *,
+    request: Request | None,
+    headers: Mapping[str, str] | None,
+) -> TaskExecution:
+    """读取 worker 快照，启用休眠时先保存文件再发布完成状态。"""
     if route.state.upstream_lost:
         return _lost_execution(route)
     worker = pool.get(route.worker_id)
@@ -201,7 +218,29 @@ async def read_task_execution(
             require_worker_generation(worker, generation)
             if metadata.get("id") != upstream_file_id or metadata.get("purpose") != "parse_output":
                 raise_api_error(502, code="invalid_upstream_response", message="Invalid result File metadata")
-            result_file_id = rewrite_file_payload(metadata, worker, registry, route.owner_scope, public_id=public_file_id)["id"]
+            if registry.archive_root is None:
+                rewrite_file_payload(metadata, worker, registry, route.owner_scope, public_id=public_file_id)
+            else:
+                local = worker.local_worker
+                assert local is not None
+                destination = registry.archive_root / public_file_id
+                try:
+                    await run_sync(local.archive_result, metadata.get("sha256sum"), destination)
+                    require_worker_generation(worker, generation)
+                    if registry.is_file_reserved(public_file_id):
+                        rewrite_file_payload(metadata, worker, registry, route.owner_scope, public_id=public_file_id)
+                        registry.get("file", public_file_id).local_path = destination
+                    else:
+                        destination.unlink(missing_ok=True)
+                except (OSError, ValueError) as exc:
+                    destination.unlink(missing_ok=True)
+                    raise ApiServerError(
+                        507, ErrorDetail(code="result_archive_failed", message="Could not retain the local parse result")
+                    ) from exc
+                except BaseException:
+                    destination.unlink(missing_ok=True)
+                    raise
+            result_file_id = public_file_id
         else:
             if existing.public_id != public_file_id:
                 raise_api_error(502, code="invalid_upstream_response", message="Public file ID changed")
@@ -232,6 +271,7 @@ async def read_task_execution(
     route.payload = payload.model_dump()
     route.state.execution = execution
     route.state.result_file_id = result_file_id
+    route.state.detached = registry.archive_root is not None and execution.status in TERMINAL_TASK_STATUSES
     return execution
 
 
@@ -286,6 +326,7 @@ class RouterTaskBackend:
 
     async def validate(self, options: UploadTaskOptions, inputs: list[TaskFileInput]) -> None:
         """能力预检不推进轮询游标，也不为尚未上传的任务预占 worker。"""
+        await self.pool.wake_gpu_worker()
         tiers = self.pool.available_tiers()
         options.tier = resolve_task_tier(options, inputs, tiers)
         checked_workers: set[str] = set()
@@ -580,6 +621,8 @@ async def maintain_task_result_leases(registry: ResourceRegistry, pool: WorkerPo
         try:
             async with asyncio.timeout(_TASK_LEASE_REFRESH_TIMEOUT_SECONDS):
                 for route in routes:
+                    if route.state.detached:
+                        continue
                     until = route.lease.retain_until
                     ended = release or (until is not None and until <= time.time())
                     headers = dict(route.state.upstream_headers)

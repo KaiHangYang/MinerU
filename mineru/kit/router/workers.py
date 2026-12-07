@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -22,16 +24,16 @@ from loguru import logger
 
 from ...model.runtime.device import get_device
 from ...parser.process_control import ManagedProcessControl
-from ...parser.managed_temp import create_managed_temp_dir
+from ...parser.managed_temp import blob_relative_path, create_managed_temp_dir
 from ...parser.process_tree import process_group_options, stop_process_tree
 from ...parser.windows_process_job import WindowsProcessJob, create_process_job
 from ...parser.execution_limits import DEFAULT_TASK_TIMEOUT_SECONDS, validate_timeout
 from ...tasks.contracts import ErrorDetail
-from ...tasks.errors import ApiServerError
+from ...tasks.errors import ApiServerError, raise_api_error
 from ...types import SERVER_STARTUP_TIERS, TIERS, ServerStartupTier, Tier
 from ...utils.stdio import utf8_subprocess_env
 from ...utils.retention import resolve_retention_seconds
-from ...utils.async_utils import run_sync
+from ...utils.async_utils import drain_future, run_sync
 
 DEFAULT_WORKER_REFRESH_INTERVAL_SECONDS = 2.0
 DEFAULT_WORKER_STARTUP_TIMEOUT_SECONDS = 300.0
@@ -197,12 +199,20 @@ class RouterSettings:
     disable_image_analysis: bool = False
     managed_webui: bool = False
     worker_api_key: str | None = field(default=None, repr=False)
+    enable_gpu_release: bool = False
 
     def __post_init__(self) -> None:
         """校验 worker tier、并发数和刷新间隔。"""
         object.__setattr__(self, "retention_seconds", resolve_retention_seconds(self.retention_seconds))
         object.__setattr__(self, "upstream_urls", tuple(dict.fromkeys(normalize_base_url(url) for url in self.upstream_urls)))
         object.__setattr__(self, "admin_api_key", (self.admin_api_key or "").strip() or None)
+        if self.enable_gpu_release and (
+            self.local_gpus != "inherit"
+            or self.upstream_urls
+            or self.managed_webui
+            or self.worker_host not in {"127.0.0.1", "::1"}
+        ):
+            raise ValueError("GPU release requires one loopback worker (--local-gpus inherit) without upstreams")
         if self.worker_tier not in SERVER_STARTUP_TIERS:
             raise ValueError(f"Unsupported worker tier: {self.worker_tier}")
         if self.worker_concurrency <= 0:
@@ -238,6 +248,7 @@ class RouterSettings:
             disable_image_analysis=os.getenv("MINERU_ROUTER_DISABLE_IMAGE_ANALYSIS") == "1",
             managed_webui=os.getenv("MINERU_ROUTER_MANAGED_WEBUI") == "1",
             worker_api_key=os.getenv("MINERU_ROUTER_WORKER_API_KEY") or None,
+            enable_gpu_release=os.getenv("MINERU_ROUTER_ENABLE_GPU_RELEASE") == "1",
         )
 
     def apply_to_env(self) -> None:
@@ -254,6 +265,7 @@ class RouterSettings:
         os.environ["MINERU_ROUTER_DISABLE_IMAGE_ANALYSIS"] = "1" if self.disable_image_analysis else "0"
         os.environ["MINERU_ROUTER_MANAGED_WEBUI"] = "1" if self.managed_webui else "0"
         os.environ["MINERU_ROUTER_WORKER_API_KEY"] = self.worker_api_key or ""
+        os.environ["MINERU_ROUTER_ENABLE_GPU_RELEASE"] = "1" if self.enable_gpu_release else "0"
         if self.admin_api_key:
             os.environ["MINERU_ROUTER_ADMIN_API_KEY"] = self.admin_api_key
         else:
@@ -274,6 +286,24 @@ class ManagedLocalWorker:
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
     process_group: bool = False
     process_job: WindowsProcessJob | None = None
+
+    def archive_result(self, raw_sha256: Any, destination: Path) -> None:
+        """把不可变 blob 交给 Router 持有，跨文件系统时原子复制。"""
+        if self.temp_dir is None or not isinstance(raw_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", raw_sha256):
+            raise ValueError("Worker result has no valid blob identity")
+        source = Path(self.temp_dir.name) / "uploads" / "blobs" / blob_relative_path(raw_sha256)
+        try:
+            os.link(source, destination)
+        except FileExistsError:
+            pass
+        except OSError:
+            with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as output:
+                temporary = Path(output.name)
+            try:
+                shutil.copyfile(source, temporary)
+                os.replace(temporary, destination)
+            finally:
+                temporary.unlink(missing_ok=True)
 
     def command(self, port: int, upload_dir: Path) -> list[str]:
         """构造正式 `mineru-kit api-server` worker 命令。"""
@@ -342,8 +372,8 @@ class ManagedLocalWorker:
                     self.process.pid, self.settings.task_timeout_seconds, self.settings.worker_startup_timeout_seconds)
         try:
             await self.wait_until_ready(client, self.settings.worker_startup_timeout_seconds)
-        except Exception:
-            await self.stop()
+        except BaseException:
+            await drain_future(asyncio.create_task(self.stop()))
             raise
 
     async def wait_until_ready(
@@ -424,6 +454,7 @@ class WorkerState:
     probe_task: asyncio.Task[None] | None = None
     recovery_task: asyncio.Task[None] | None = None
     expired_observed_at: dict[str, float] = field(default_factory=dict)
+    suspended: bool = False
 
     @property
     def tiers(self) -> set[Tier]:
@@ -481,7 +512,7 @@ class WorkerPool:
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(60.0, connect=10.0),
             transport=transport,
-            trust_env=not settings.managed_webui,
+            trust_env=not (settings.managed_webui or settings.enable_gpu_release),
         )
         self._on_local_worker_replaced = on_local_worker_replaced
         self._workers: dict[str, WorkerState] = {}
@@ -634,7 +665,7 @@ class WorkerPool:
             return
         for worker in self.workers:
             local = worker.local_worker
-            if local is None or worker.recovery_exhausted:
+            if local is None or worker.recovery_exhausted or worker.suspended:
                 continue
             control = getattr(local, "control", None)
             now = time.monotonic()
@@ -687,6 +718,8 @@ class WorkerPool:
 
     async def _refresh_worker(self, worker: WorkerState) -> None:
         """复用启停超时重建死亡进程，启动失败按 5/10/20/30 秒退避。"""
+        if worker.suspended:
+            return
         if worker.local_worker is not None:
             if worker.recovery_exhausted:
                 return
@@ -776,7 +809,74 @@ class WorkerPool:
 
     def healthy_workers(self) -> list[WorkerState]:
         """仅返回允许新任务接入的健康节点；旧任务仍可通过 get 访问 draining。"""
-        return [worker for worker in self.workers if worker.state == "active" and worker.healthy and worker.base_url]
+        return [
+            worker
+            for worker in self.workers
+            if worker.state == "active" and not worker.suspended and worker.healthy and worker.base_url
+        ]
+
+    def advertised_workers(self) -> list[WorkerState]:
+        """休眠时保留能力发现，普通健康故障仍遵循既有 503 契约。"""
+        return self.healthy_workers() + [worker for worker in self.workers if worker.suspended and worker.features]
+
+    async def suspend_gpu_worker(self) -> None:
+        """停止唯一托管进程，并阻止后台探测把休眠判成崩溃。"""
+        (worker,) = self.workers
+        local = worker.local_worker
+        assert local is not None
+        if worker.active_jobs or (local.control is not None and local.control.has_active_executions()):
+            raise_api_error(409, code="gpu_worker_busy", message="The GPU worker is still processing tasks")
+        worker.suspended = True
+        async with worker.refresh_lock:
+            worker.healthy = False
+            worker.base_url = ""
+            if local.process is None and local.temp_dir is None:
+                return
+            try:
+                await local.stop()
+            except Exception:
+                logger.exception("Failed to stop GPU worker {}", worker.worker_id)
+                raise_api_error(503, code="gpu_release_failed", message="Could not confirm GPU worker shutdown")
+            worker.generation += 1
+
+    async def wake_gpu_worker(self) -> None:
+        """同一批并发提交共享一次冷启动，失败后保留进程所有权和重试入口。"""
+        if not self.settings.enable_gpu_release:
+            return
+        (worker,) = self.workers
+        if not worker.suspended:
+            return
+        local = worker.local_worker
+        assert local is not None
+        async with worker.refresh_lock:
+            if not worker.suspended:
+                return
+            try:
+                if local.process is not None:
+                    await local.stop()
+                    worker.generation += 1
+                await local.start(self.client)
+                worker.base_url = local.base_url
+                await self._probe_worker(worker)
+                if not worker.healthy:
+                    raise RuntimeError(worker.last_error or "GPU worker was not ready")
+            except asyncio.CancelledError:
+                if local.process is not None:
+                    await drain_future(asyncio.create_task(local.stop()))
+                raise
+            except ApiServerError:
+                raise
+            except Exception:
+                logger.exception("Failed to wake GPU worker {}", worker.worker_id)
+                raise_api_error(503, code="gpu_wakeup_failed", message="Could not start the GPU worker")
+            worker.restart_requested = False
+            worker.startup_error = None
+            worker.restart_failures = 0
+            worker.recovery_exhausted = False
+            worker.retry_at = 0.0
+            worker.timed_out_file_ids.clear()
+            worker.expired_observed_at.clear()
+            worker.suspended = False
 
     def available_tiers(self) -> set[Tier]:
         """聚合全部健康 worker 暴露的请求 tier。"""

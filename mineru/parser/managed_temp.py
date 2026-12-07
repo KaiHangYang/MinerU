@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # 为 UUID socket（37 字节）和 multiprocessing 的 pymp/sock 名称预留空间，兼容 macOS/Linux。
 _MAX_SCRATCH_PATH_BYTES = 60
@@ -30,4 +30,9 @@ def create_managed_temp_dir(*, reserve_worker: bool = False) -> tempfile.Tempora
     raise RuntimeError("No temporary root is short enough for managed worker IPC")
 
 
-__all__ = ["create_managed_temp_dir"]
+def blob_relative_path(sha256sum: str) -> PurePosixPath:
+    """定位服务上传目录中以 SHA-256 寻址的 blob。"""
+    return PurePosixPath(sha256sum[:2], sha256sum[2:])
+
+
+__all__ = ["blob_relative_path", "create_managed_temp_dir"]

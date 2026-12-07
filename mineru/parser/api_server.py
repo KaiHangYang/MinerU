@@ -70,6 +70,7 @@ from .page_range import (
 from .page_range import (
     format_page_range as _compact_page_numbers,
 )
+from .managed_temp import blob_relative_path
 from .process_control import ManagedProcessControlWatcher
 from .execution_limits import DEFAULT_TASK_TIMEOUT_SECONDS, ExecutionLease, ExecutionReporter, validate_timeout
 from .server_tiers import model_tier_for_server_tiers, parse_server_tier, resolve_server_tiers
@@ -523,12 +524,8 @@ class FileStore:
 
     # ── blob helpers ─────────────────────────────────────────────────
 
-    @staticmethod
-    def _blob_path(sha256hex: str) -> pathlib.PurePosixPath:
-        return pathlib.PurePosixPath(sha256hex[:2]) / sha256hex[2:]
-
     def _blob_abs(self, sha256hex: str) -> pathlib.Path:
-        return self._blobs / self._blob_path(sha256hex)
+        return self._blobs / blob_relative_path(sha256hex)
 
     def blob_exists(self, sha256hex: str) -> bool:
         with self._lock:

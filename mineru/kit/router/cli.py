@@ -52,6 +52,12 @@ def router_cmd(
         envvar="MINERU_ROUTER_ADMIN_API_KEY",
         help=t("Bearer key enabling Router upstream management APIs"),
     ),
+    enable_gpu_release: bool = typer.Option(
+        False,
+        "--enable-gpu-release",
+        envvar="MINERU_ROUTER_ENABLE_GPU_RELEASE",
+        help="Enable manual GPU release and on-demand worker restart (requires --local-gpus inherit)",
+    ),
 ) -> None:
     """启动只暴露 MinerU V1 API 的独立 Router 服务。"""
     if worker_tier not in SERVER_STARTUP_TIERS:
@@ -75,6 +81,7 @@ def router_cmd(
             retention_seconds=retention_seconds,
             admin_api_key=admin_api_key,
             task_timeout_seconds=task_timeout,
+            enable_gpu_release=enable_gpu_release,
         )
     except ValueError as exc:
         exit_with_message("invalid_request", str(exc))

@@ -72,6 +72,29 @@ services:
       - ./model-cache/dot-modelscope:/root/.modelscope
       - ./output:/vllm-workspace/output
 
+  mineru-api-gpu-release:
+    extends:
+      service: mineru-api
+    image: mineru:local
+    build:
+      context: ..
+      dockerfile: docker/china/Dockerfile
+      target: source
+    container_name: mineru-api-gpu-release
+    profiles: ["gpu-release"]
+    ports: !override
+      - 127.0.0.1:8000:8000
+    command:
+      - mineru-kit
+      - router
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --local-gpus
+      - inherit
+      - --enable-gpu-release
+
   mineru-router:
     image: mineru:4
     container_name: mineru-router

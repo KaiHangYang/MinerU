@@ -66,6 +66,7 @@ def test_management_authentication_and_openapi(enabled: bool) -> None:
     """未配置 Key 时接口不存在；启用后所有管理操作均使用独立认证且不向下传递。"""
     app, requests = _fake_app(_settings(enabled=enabled))
     with TestClient(app) as client:
+        assert client.post("/v1/admin/gpu/release").status_code == 404
         for method, path in (("GET", WORKERS), ("POST", WORKERS), ("DELETE", f"{WORKERS}/remote-1")):
             for headers in ({}, {"authorization": "Bearer parse-key"}):
                 response = client.request(method, path, headers=headers, json={"url": "http://worker"})

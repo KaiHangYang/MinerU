@@ -10,8 +10,46 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestReleaseGPU(t *testing.T) {
+	for _, test := range []struct {
+		status int
+		body   string
+		want   string
+	}{
+		{http.StatusNoContent, "", ""},
+		{http.StatusConflict, "", "GPU worker is busy (HTTP 409)"},
+		{http.StatusNotFound, "", "--enable-gpu-release"},
+		{http.StatusServiceUnavailable, "Could not confirm GPU worker shutdown", "Could not confirm GPU worker shutdown"},
+		{http.StatusOK, "unexpected response", "GPU release failed (HTTP 200)"},
+	} {
+		t.Run(http.StatusText(test.status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/mineru/v1/admin/gpu/release" || r.Header.Get("Authorization") != "" {
+					t.Errorf("expected an unauthenticated release POST at the configured prefix, got %s %s", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(test.status)
+				if test.body != "" {
+					fmt.Fprint(w, test.body)
+				}
+			}))
+			defer server.Close()
+			backend := NewLocalBackend(server.URL + "/mineru")
+			backend.APIKey = "parse-only-key"
+			err := backend.ReleaseGPU(t.Context())
+			if test.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("expected error containing %q, got %v", test.want, err)
+			}
+		})
+	}
+}
 
 func TestLocalV1Flow(t *testing.T) {
 	for _, verbose := range []bool{false, true} {

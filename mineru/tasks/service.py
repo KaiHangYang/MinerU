@@ -165,6 +165,17 @@ class TaskStore:
         if self._collector is None and not self._closing:
             self._collector = asyncio.create_task(self._collect_loop(), name="mineru-task-retention")
 
+    def has_active_work(self) -> bool:
+        """检查待上传、待执行和仍在清理的文件，已完成任务的保留租约不阻塞。"""
+        for record in self._records.values():
+            self._expire_uploads(record)
+            if record.status not in TERMINAL_TASK_STATUSES or any(
+                file.upload_active or (file.operation is not None and not file.operation.done())
+                for file in record.file_states
+            ):
+                return True
+        return False
+
     async def _collect_loop(self) -> None:
         """定期清理过期元数据；上传与状态请求也执行同一截止检查。"""
         while True:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 from urllib.parse import quote
 
@@ -197,7 +198,11 @@ def _request_schema() -> dict[str, Any]:
     return {"requestBody": {"required": True, "content": {"application/json": {"schema": expand(schema)}}}}
 
 
-def build_task_router(factory: Callable[[Request], TaskBackend]) -> APIRouter:
+def build_task_router(
+    factory: Callable[[Request], TaskBackend],
+    *,
+    admit: Callable[[], AbstractContextManager[None]] = nullcontext,
+) -> APIRouter:
     """两类部署使用同一任务协议，下载交给已有 Files 入口。"""
     router = APIRouter(prefix="/v1", tags=["Tasks"])
 
@@ -208,7 +213,8 @@ def build_task_router(factory: Callable[[Request], TaskBackend]) -> APIRouter:
         store: TaskStore = request.app.state.task_store
         try:
             options, inputs = await _read_submission(request)
-            record = await store.create(backend, options, inputs, lease_seconds=_retention_lease(request) or 0)
+            with admit():
+                record = await store.create(backend, options, inputs, lease_seconds=_retention_lease(request) or 0)
         except BaseException:
             backend.release_uploads(rollback=True)
             raise

@@ -99,9 +99,9 @@ async def _submit(client: httpx.AsyncClient, *, filename: str = "input.html", ur
     return response.json()
 
 
-async def _terminal(client: httpx.AsyncClient, task: dict[str, Any]) -> dict[str, Any]:
+async def _terminal(client: httpx.AsyncClient, task: dict[str, Any], *, timeout: float = 10) -> dict[str, Any]:
     """按真实公共链接等待终态，超时不允许测试永久挂起。"""
-    async with asyncio.timeout(10):
+    async with asyncio.timeout(timeout):
         while True:
             response = await client.get(task_url(client, task))
             assert response.status_code == 200, response.text

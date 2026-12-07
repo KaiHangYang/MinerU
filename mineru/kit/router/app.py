@@ -7,14 +7,18 @@ import asyncio
 import copy
 import hashlib
 import json
+import tempfile
 import time
-from contextlib import asynccontextmanager
+from collections.abc import Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, AsyncIterator
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
+from starlette.types import Receive, Scope, Send
 
 from ...tasks.errors import ApiServerError
 from ...tasks.execution import TaskExecution
@@ -22,6 +26,7 @@ from ...tasks.contracts import ErrorDetail
 from ...tasks.http import build_task_router
 from ...tasks.service import TaskStore
 from ...types import TIERS
+from ...utils.async_utils import drain_future
 from ...version import __version__
 from .proxy import (
     RouterProxyError,
@@ -34,6 +39,7 @@ from .proxy import (
 )
 from .resources import (
     ExecutionRoute,
+    FileRoute,
     ResourceKind,
     ResourceRegistry,
     ResourceRoute,
@@ -70,6 +76,20 @@ def _route_or_404(
     if route is None or route.owner_scope != owner_scope:
         raise RouterProxyError(404, f"{kind}_not_found", f"{kind.title()} {public_id} not found")
     return route
+
+
+class _ArchivedResultResponse(FileResponse):
+    """在响应发送期间保留 Router 持有的文件，支持 Range 和常规下载。"""
+
+    def __init__(self, route: FileRoute, registry: ResourceRegistry) -> None:
+        assert route.local_path is not None and route.payload is not None
+        self.route = route
+        self.registry = registry
+        super().__init__(route.local_path, filename=route.payload["file_name"])
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        with self.registry.pin_route(self.route):
+            await super().__call__(scope, receive, send)
 
 
 def _successful_json(upstream: httpx.Response) -> dict[str, Any] | Response:
@@ -117,7 +137,7 @@ def _usage_payload(request: Request, registry: ResourceRegistry, pool: WorkerPoo
             "max_pages_per_file": None,
             "max_file_size_bytes": None,
             "max_files_per_job": 100,
-            "max_concurrent_jobs": sum(worker.max_concurrent_jobs for worker in pool.healthy_workers()),
+            "max_concurrent_jobs": sum(worker.max_concurrent_jobs for worker in pool.advertised_workers()),
             "max_file_retention_days": None,
         },
     }
@@ -173,9 +193,35 @@ def create_app(
 ) -> FastAPI:
     """创建完整代理 MinerU V1 资源面的 Router FastAPI 应用。"""
     resolved_settings = settings or RouterSettings.from_env()
-    registry = ResourceRegistry(resolved_settings.retention_seconds)
+    archive = tempfile.TemporaryDirectory(prefix="mineru-router-results-") if resolved_settings.enable_gpu_release else None
+    registry = ResourceRegistry(resolved_settings.retention_seconds, archive_root=Path(archive.name) if archive else None)
     source_store = SourceFileStore(resolved_settings.retention_seconds)
     task_store = TaskStore(resolved_settings.retention_seconds)
+    submissions = 0
+    releasing_gpu = False
+
+    @contextmanager
+    def admit_task() -> Iterator[None]:
+        """在清单执行预检前登记请求，防止释放和尚未创建记录的提交交叉。"""
+        nonlocal submissions
+        if releasing_gpu:
+            raise RouterProxyError(503, "gpu_releasing", "The GPU worker is shutting down; retry after release")
+        submissions += 1
+        try:
+            yield
+        finally:
+            submissions -= 1
+
+    async def release_gpu() -> None:
+        """只在空闲时暂停接单，客户端断连也要等进程退出后再解除接单屏障。"""
+        nonlocal releasing_gpu
+        if releasing_gpu or submissions or task_store.has_active_work():
+            raise RouterProxyError(409, "gpu_worker_busy", "GPU release requires all tasks and submissions to finish")
+        releasing_gpu = True
+        try:
+            await drain_future(asyncio.create_task(pool.suspend_gpu_worker()))
+        finally:
+            releasing_gpu = False
 
     async def _invalidate_replaced_worker(worker: WorkerState) -> None:
         """在本地 worker replacement 发布前移除旧 generation 的资源状态。"""
@@ -279,8 +325,12 @@ def create_app(
             from .tasks import maintain_task_result_leases
 
             await maintain_task_result_leases(registry, pool, release=True)
-            await pool.close()
-            source_store.close()
+            try:
+                await pool.close()
+            finally:
+                source_store.close()
+                if archive is not None:
+                    archive.cleanup()
 
     application = FastAPI(
         title="MinerU V1 Router",
@@ -325,7 +375,7 @@ def create_app(
     @application.get("/v1/health")
     async def health() -> Response:
         """聚合健康 worker 的 source/output 能力并返回 Router V1 health。"""
-        workers = pool.healthy_workers()
+        workers = pool.advertised_workers()
         if not workers:
             if resolved_settings.managed_webui:
                 for worker in pool.workers:
@@ -338,10 +388,27 @@ def create_app(
         task_output_formats = sorted(
             {output_format for worker in workers for output_format in worker.features.get("task_output_formats") or []}
         )
+        gpu_status: dict[str, str] = {}
+        if resolved_settings.enable_gpu_release:
+            worker = workers[0]
+            local = worker.local_worker
+            assert local is not None
+            if releasing_gpu:
+                state = "releasing"
+            elif not worker.suspended:
+                state = "ready"
+            elif submissions:
+                state = "starting"
+            elif local.process is None:
+                state = "suspended"
+            else:
+                state = "unavailable"
+            gpu_status["gpu_worker"] = state
         return JSONResponse(
             {
                 "status": "ok",
                 "version": __version__,
+                **gpu_status,
                 **({"runtime": workers[0].runtime} if resolved_settings.managed_webui
                    and len(workers) == 1 and workers[0].runtime is not None else {}),
                 "features": {
@@ -354,9 +421,11 @@ def create_app(
     @application.get("/v1/models")
     async def models() -> dict[str, Any]:
         """按 model id 保序去重聚合健康 worker 模型列表。"""
-        _healthy_worker_or_503(pool)
+        workers = pool.advertised_workers()
+        if not workers:
+            _healthy_worker_or_503(pool)
         by_id: dict[str, dict[str, Any]] = {}
-        for worker in pool.healthy_workers():
+        for worker in workers:
             for model in worker.models:
                 if model.get("id"):
                     by_id.setdefault(str(model["id"]), copy.deepcopy(model))
@@ -365,7 +434,7 @@ def create_app(
     @application.get("/v1/models/{model_id}")
     async def model(model_id: str) -> dict[str, Any]:
         """返回任一健康 worker 暴露的指定模型信息。"""
-        for worker in pool.healthy_workers():
+        for worker in pool.advertised_workers():
             found = next((item for item in worker.models if item.get("id") == model_id), None)
             if found is not None:
                 return copy.deepcopy(found)
@@ -374,7 +443,8 @@ def create_app(
     @application.get("/v1/tiers")
     async def tiers() -> dict[str, Any]:
         """按公共 tier 顺序聚合健康 worker 的能力。"""
-        available = pool.available_tiers()
+        workers = pool.advertised_workers()
+        available = {tier for worker in workers for tier in worker.tiers}
         if not available:
             raise RouterProxyError(503, "upstream_unavailable", "No healthy MinerU V1 upstream is available")
         data: list[dict[str, Any]] = []
@@ -382,11 +452,7 @@ def create_app(
             if tier not in available:
                 continue
             tier_info = next(
-                (
-                    copy.deepcopy(worker.tier_metadata[tier])
-                    for worker in pool.healthy_workers()
-                    if tier in worker.tier_metadata
-                ),
+                (copy.deepcopy(worker.tier_metadata[tier]) for worker in workers if tier in worker.tier_metadata),
                 {"id": tier, "description": f"Router-discovered {tier} parsing tier.", "current_model": None},
             )
             data.append(tier_info)
@@ -397,6 +463,8 @@ def create_app(
         """查询 Router file 所属 worker 的最新元数据。"""
         owner_scope = _caller_scope(request)
         route = _route_or_404(registry, "file", file_id, owner_scope)
+        if isinstance(route, FileRoute) and route.local_path is not None:
+            return JSONResponse(route.payload)
         worker = pool.get(route.worker_id)
         upstream = await request_upstream(pool, worker, "GET", f"/v1/files/{route.upstream_id}", request=request)
         result = _successful_json(upstream)
@@ -411,6 +479,8 @@ def create_app(
     async def get_file_content(file_id: str, request: Request) -> Response:
         """流式代理 Router file 所属 worker 的内容。"""
         route = _route_or_404(registry, "file", file_id, _caller_scope(request))
+        if isinstance(route, FileRoute) and route.local_path is not None:
+            return _ArchivedResultResponse(route, registry)
         return await stream_upstream(
             pool,
             pool.get(route.worker_id),
@@ -435,8 +505,14 @@ def create_app(
         return RouterTaskBackend(request, _caller_scope(request), finalize_task_job)
 
     install_task_error_handlers(application)
-    application.include_router(build_task_router(task_backend))
-    if resolved_settings.admin_api_key:
+    if resolved_settings.enable_gpu_release:
+        application.add_api_route(
+            "/v1/admin/gpu/release", release_gpu, methods=["POST"], status_code=204, response_class=Response, tags=["GPU"]
+        )
+        application.include_router(build_task_router(task_backend, admit=admit_task))
+    else:
+        application.include_router(build_task_router(task_backend))
+    if resolved_settings.admin_api_key and not resolved_settings.enable_gpu_release:
         application.include_router(
             build_admin_router(
                 pool,

@@ -64,6 +64,10 @@ bytes using each file's `upload.url` and headers, and downloads ZIP bundles from
 `result_url`. SHA-256 preflight allows the server to reuse cached source files.
 API Server and Router URLs may include a reverse-proxy path prefix.
 
+Use `mineru-cli release-gpu` with a configured local backend to release GPU memory
+on a Router started with `--enable-gpu-release`. The command requires no admin key.
+If the server still has outstanding tasks, wait for them to finish and retry.
+
 Earlier V1 uploads/parse-jobs servers and legacy 3.x servers remain supported.
 Protocol selection happens before submission; authentication or server errors
 never cause a second submission through another protocol. For current Tasks,

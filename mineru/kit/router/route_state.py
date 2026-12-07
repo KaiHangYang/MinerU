@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -35,6 +36,8 @@ class ExecutionRouteState:
     loss_error: ErrorDetail | None = None
     # 租约指向的结果可能在执行快照因 worker 丢失而失效后仍需清理。
     result_file_id: str | None = None
+    detached: bool = False
+    archive_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def release_reservation(self) -> None:
         """先交还本地所有权再幂等释放，仅由预占对象处理 worker generation。"""

@@ -56,6 +56,8 @@ class ResourceRoute(ABC):
 class FileRoute(ResourceRoute):
     """保存文件映射及其原始响应缓存，内部生命周期字段不进入响应字典。"""
 
+    local_path: Path | None = None
+
     @property
     def kind(self) -> Literal["file"]:
         """文件路由在全部索引和查询中保持固定种类。"""
@@ -273,9 +275,10 @@ async def stored_file_chunks(path: Path, chunk_size: int = 1024 * 1024) -> Async
 class ResourceRegistry:
     """维护当前 Router 进程的文件与私有执行路由。"""
 
-    def __init__(self, retention_seconds: int | None = None) -> None:
+    def __init__(self, retention_seconds: int | None = None, *, archive_root: Path | None = None) -> None:
         """初始化按公共标识和 upstream 标识建立的双向索引。"""
         self.retention_seconds = resolve_retention_seconds(retention_seconds)
+        self.archive_root = archive_root
         self._by_public: dict[ResourceKind, dict[str, ResourceRoute]] = {
             "file": {},
             "job": {},
@@ -521,6 +524,8 @@ class ResourceRegistry:
         if kind == "file" and public_id not in self._task_file_ids and public_id not in self._reserved_file_ids:
             self._allocated_file_ids.discard(public_id)
         if route is not None:
+            if isinstance(route, FileRoute) and route.local_path is not None:
+                route.local_path.unlink(missing_ok=True)
             if kind == "job":
                 totals = self._retired_usage.setdefault(route.owner_scope, {"jobs_created": 0, "files_processed": 0})
                 for usage_key, count in self._job_usage(route).items():
@@ -535,7 +540,11 @@ class ResourceRegistry:
         removed: list[ResourceRoute] = []
         for routes in self._by_public.values():
             for public_id, route in list(routes.items()):
-                if route.worker_id != worker_id or (isinstance(route, ExecutionRoute) and route.state.upstream_lost):
+                if route.worker_id != worker_id:
+                    continue
+                if isinstance(route, FileRoute) and route.local_path is not None:
+                    continue
+                if isinstance(route, ExecutionRoute) and (route.state.upstream_lost or route.state.detached):
                     continue
                 removed.append(route)
                 self.remove(route.kind, public_id)

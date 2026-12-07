@@ -112,6 +112,11 @@ class ManagedProcessControl:
             CONTROL_REPORT_ENV: "1" if self.execution_reports else "0",
         }
 
+    def has_active_executions(self) -> bool:
+        """在父进程中检查实际执行和清理是否仍在进行。"""
+        with self._lock:
+            return bool(self._executions)
+
     def expired_executions(self, now: float) -> tuple[ExecutionLease, ...]:
         """在接收线程更新的快照上检查期限，取消状态不会提前删除执行。"""
         with self._lock:

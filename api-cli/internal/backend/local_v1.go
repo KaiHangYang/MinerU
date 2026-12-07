@@ -15,6 +15,28 @@ import (
 	"strings"
 )
 
+// ReleaseGPU asks the self-hosted Router to stop its idle inference worker.
+func (b *LocalBackend) ReleaseGPU(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.BaseURL+"/v1/admin/gpu/release", nil)
+	if err != nil {
+		return err
+	}
+	status, raw, err := metadataRequest(b.Client, req)
+	if err != nil {
+		return err
+	}
+	switch status {
+	case http.StatusNoContent:
+		return nil
+	case http.StatusConflict:
+		return fmt.Errorf("GPU worker is busy (HTTP 409); wait for outstanding tasks to finish")
+	case http.StatusNotFound:
+		return fmt.Errorf("GPU release is unavailable (HTTP 404); use a local MinerU Router started with --enable-gpu-release")
+	default:
+		return fmt.Errorf("GPU release failed (HTTP %d): %s", status, strings.TrimSpace(string(raw)))
+	}
+}
+
 // Detect before submitting: only a missing V1 endpoint selects the legacy API.
 // An unhealthy or unauthorized V1 server must never trigger a second submission.
 func (b *LocalBackend) detectProtocol(ctx context.Context) error {
